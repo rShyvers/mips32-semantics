@@ -12,6 +12,7 @@ paths in both branches, such as `docs/spec/SPEC-NOTES.md` and `../Semantics/Step
 | `DESIGN.md` | Architecture of the Lean development (model, specs, manual spec, refinement, harnesses) |
 | `MANUAL-SPEC.md` | Design of the independent manual transcription `Semantics/Manual/` and its transcription guide |
 | `PROOF-NOTES.md` | Proof reading order, the comparator arrangement, notes per wave |
+| `EQUIVALENCE.md` | Program equivalence: `EquivSpec`, `Holds`/`Refuted`, the tactics, `EquivCheck` and its report, proved examples, limits |
 | `AUDIT.md` | Audit record |
 | `TRACE.md` | GENERATED instruction traceability matrix (`scripts/trace.py`) |
 | `spec/INSTRUCTION-REF.md` | Per-instruction semantics with manual citations (document, revision, section, printed page) |
