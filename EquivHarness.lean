@@ -7,6 +7,8 @@ import Semantics.Asm
 import Semantics.Step
 import Semantics.Env
 import Semantics.Refine.Abs
+import Semantics.Equiv.Examples
+import Semantics.Equiv.Check
 
 /-!
 # EquivHarness — arithmetic equivalence corpus (thin interpreter, no MARS)
@@ -42,130 +44,118 @@ oracle, and there is no external oracle question being asked here.
 Every program takes its input(s) in `$a0` (register 4) and, for the one
 two-input pair, also `$a1` (register 5); every program leaves its result in
 `$t9` (register 25) and halts cleanly via `syscall 10`.
+
+## Tested here, proved in `Semantics/Equiv/Examples.lean`
+
+Every pair is also a theorem about **all** inputs (`Equiv.EquivSpec.Holds`, or `Refuted` with a
+concrete counterexample for the two deliberate bugs), kernel-checked by `lake check`. This harness is
+the executable twin: it checks that each `tests/equiv` file is the text the theorem is about (and
+that the assembler still produces the same image), then runs both programs with the
+`lake exe EquivCheck` engine (`Semantics/Equiv/Check.lean`) on edge values and random inputs, from the
+same start states, to the same end and with the same observation as the theorems, and prints the
+theorem next to the test result.
 -/
 
-/-- One equivalence claim: run `basePath` and `variantPath` on the same
-inputs and compare `$t9`. `expectEquivalent := true` means every tested
-input must agree (a real, provable equivalence); `false` means at least one
-input is expected to disagree (a deliberately-wrong variant, kept in the
-corpus specifically to prove this harness isn't vacuously green). -/
+/-- One equivalence claim, with its machine-checked proof (`Semantics/Equiv/Examples.lean`): the
+spec whose programs are the embedded copies of `basePath`/`variantPath`, and the theorem — `spec.Holds`
+(equivalent for every input) when `expectEquivalent`, else `spec.Refuted` (a concrete input where the
+outcomes differ). The `proof` field makes this table fail to compile if a theorem is missing or proves
+something else. -/
 structure EquivCase where
   name : String
   basePath : String
   variantPath : String
   expectEquivalent : Bool
   note : String
+  spec : Equiv.EquivSpec
+  theorem_ : String
+  proof : if expectEquivalent then spec.Holds else spec.Refuted
 
+open Equiv.Examples in
 def corpus : List EquivCase :=
-  [ { name := "mul_pow2"
-    , basePath := "tests/equiv/mul_pow2_base.asm"
-    , variantPath := "tests/equiv/mul_pow2_shift.asm"
-    , expectEquivalent := true
-    , note := "x*8 via the Release 6 mul vs sll by 3" }
-  , { name := "mul_const5"
-    , basePath := "tests/equiv/mul_const5_base.asm"
-    , variantPath := "tests/equiv/mul_const5_shiftadd.asm"
-    , expectEquivalent := true
-    , note := "x*5 via the Release 6 mul vs (x<<2)+x (addu, non-trapping)" }
-  , { name := "div_pow2_buggy"
-    , basePath := "tests/equiv/div_pow2_base.asm"
-    , variantPath := "tests/equiv/div_pow2_shift_buggy.asm"
-    , expectEquivalent := false
-    , note := "x/4 via the Release 6 div vs plain sra (WRONG: rounds toward -inf, not zero)" }
-  , { name := "div_pow2_correct"
-    , basePath := "tests/equiv/div_pow2_base.asm"
-    , variantPath := "tests/equiv/div_pow2_shift_correct.asm"
-    , expectEquivalent := true
-    , note := "x/4 via the Release 6 div vs branching bias-corrected sra" }
-  , { name := "mod_pow2_buggy"
-    , basePath := "tests/equiv/mod_pow2_base.asm"
-    , variantPath := "tests/equiv/mod_pow2_mask_buggy.asm"
-    , expectEquivalent := false
-    , note := "x%4 via the Release 6 mod vs plain andi mask (WRONG: always non-negative)" }
-  , { name := "mod_pow2_correct"
-    , basePath := "tests/equiv/mod_pow2_base.asm"
-    , variantPath := "tests/equiv/mod_pow2_mask_correct.asm"
-    , expectEquivalent := true
-    , note := "x%4 via the Release 6 mod vs a0 - (bias-corrected quotient)*4" }
-  , { name := "sub_twos_complement"
-    , basePath := "tests/equiv/sub_base.asm"
-    , variantPath := "tests/equiv/sub_twos_complement.asm"
-    , expectEquivalent := true
-    , note := "a0-a1 via subu vs nor+addiu+addu (two's-complement negate-and-add)" }
+  [ { name := "mul_pow2", basePath := "tests/equiv/mul_pow2_base.asm"
+    , variantPath := "tests/equiv/mul_pow2_shift.asm", expectEquivalent := true
+    , note := "x*8 via the Release 6 mul vs sll by 3"
+    , spec := mulPow2, theorem_ := "Equiv.Examples.mul_pow2_equiv : mulPow2.Holds"
+    , proof := mul_pow2_equiv }
+  , { name := "mul_const5", basePath := "tests/equiv/mul_const5_base.asm"
+    , variantPath := "tests/equiv/mul_const5_shiftadd.asm", expectEquivalent := true
+    , note := "x*5 via the Release 6 mul vs (x<<2)+x (addu, non-trapping)"
+    , spec := mulConst5, theorem_ := "Equiv.Examples.mul_const5_equiv : mulConst5.Holds"
+    , proof := mul_const5_equiv }
+  , { name := "div_pow2_buggy", basePath := "tests/equiv/div_pow2_base.asm"
+    , variantPath := "tests/equiv/div_pow2_shift_buggy.asm", expectEquivalent := false
+    , note := "x/4 via the Release 6 div vs plain sra (WRONG: rounds toward -inf, not zero)"
+    , spec := divPow2Buggy, theorem_ := "Equiv.Examples.div_pow2_buggy_refuted : divPow2Buggy.Refuted"
+    , proof := div_pow2_buggy_refuted }
+  , { name := "div_pow2_correct", basePath := "tests/equiv/div_pow2_base.asm"
+    , variantPath := "tests/equiv/div_pow2_shift_correct.asm", expectEquivalent := true
+    , note := "x/4 via the Release 6 div vs branching bias-corrected sra"
+    , spec := divPow2Correct, theorem_ := "Equiv.Examples.div_pow2_correct_equiv : divPow2Correct.Holds"
+    , proof := div_pow2_correct_equiv }
+  , { name := "mod_pow2_buggy", basePath := "tests/equiv/mod_pow2_base.asm"
+    , variantPath := "tests/equiv/mod_pow2_mask_buggy.asm", expectEquivalent := false
+    , note := "x%4 via the Release 6 mod vs plain andi mask (WRONG: always non-negative)"
+    , spec := modPow2Buggy, theorem_ := "Equiv.Examples.mod_pow2_buggy_refuted : modPow2Buggy.Refuted"
+    , proof := mod_pow2_buggy_refuted }
+  , { name := "mod_pow2_correct", basePath := "tests/equiv/mod_pow2_base.asm"
+    , variantPath := "tests/equiv/mod_pow2_mask_correct.asm", expectEquivalent := true
+    , note := "x%4 via the Release 6 mod vs a0 - (bias-corrected quotient)*4"
+    , spec := modPow2Correct, theorem_ := "Equiv.Examples.mod_pow2_correct_equiv : modPow2Correct.Holds"
+    , proof := mod_pow2_correct_equiv }
+  , { name := "mul_loop", basePath := "", variantPath := "", expectEquivalent := true
+    , note := "x*y by repeated addition (a loop) vs the Release 6 mul; programs embedded in Semantics/Equiv/Examples.lean; tested with $a1 in [0,5]; also proved for all inputs: Equiv.Examples.mul_loop_equiv : mulLoopAll.Holds"
+    , spec := mulLoopSmall, theorem_ := "Equiv.Examples.mul_loop_small_equiv : mulLoopSmall.Holds"
+    , proof := mul_loop_small_equiv }
+  , { name := "sub_twos_complement", basePath := "tests/equiv/sub_base.asm"
+    , variantPath := "tests/equiv/sub_twos_complement.asm", expectEquivalent := true
+    , note := "a0-a1 via subu vs nor+addiu+addu (two's-complement negate-and-add)"
+    , spec := subTwos, theorem_ := "Equiv.Examples.sub_twos_complement_equiv : subTwos.Holds"
+    , proof := sub_twos_complement_equiv }
   ]
-
-/-- Signed 32-bit test vectors: zero, unit steps around every pair's
-divisor/shift-amount (both exact multiples and non-multiples, both signs),
-the INT_MIN/INT_MAX boundary (and INT_MIN+3, the div/mod bias-add's own
-edge case), and a handful of larger ordinary and overflow-triggering
-values. The second component is only exercised by `sub_twos_complement`
-(every other program ignores `$a1`); for everything else it's filler. -/
-def testVectors : List (Int × Int) :=
-  [ (0,0), (1,0), (-1,0), (2,0), (-2,0), (3,0), (-3,0), (4,0), (-4,0), (5,0), (-5,0)
-  , (7,0), (-7,0), (8,0), (-8,0)
-  , (2147483647,0), (-2147483648,0), (-2147483645,0)
-  , (100,0), (-100,0), (101,0), (-101,0)
-  , (123456789,0), (-123456789,0)
-  , (429496729,0), (858993459,0), (-858993459,0), (-429496730,0)
-  , (268435456,0), (-268435456,0), (536870912,0)
-  -- sub-specific pairs (meaningful two-input cases; harmless as single-input
-  -- filler elsewhere, since single-input programs never read $a1)
-  , (5,3), (3,5), (-5,3), (5,-3), (-5,-3), (0,1), (1,0)
-  , (2147483647,-1), (-2147483648,1), (-2147483648,-1)
-  , (-2147483648,-2147483648), (2147483647,2147483647)
-  , (100,37), (-100,-37), (37,-100)
-  ]
-
-/-- Outcome of running one assembled program on one input. -/
-inductive RunOutcome where
-  | result (v : Int)                 -- clean exit; `$t9`'s signed value
-  | otherHalt (reason : String)      -- halted some other way (not `.exit`)
-  | limitReached
-
-/-- Load `prog` (`Env.load`), set `$a0`/`$a1`, and run it hosted. -/
-def runOne (prog : Program) (a0 a1 : Int) (fuel : Nat) : RunOutcome :=
-  let s0 := load prog
-  let s0 := writeReg s0 4 (ofInt32 a0)
-  let s0 := writeReg s0 5 (ofInt32 a1)
-  match runHosted { image := prog } fuel { machine := s0 } with
-  | .halted .exit h _ => .result (asSigned (readReg h.machine 25))
-  | .halted (.unhandledException code epc bad) _ _ =>
-    .otherHalt s!"unhandledException code={code.toNat} epc={epc} badVAddr={bad}"
-  | .halted (.noInstruction pc) _ _ => .otherHalt s!"noInstruction {pc}"
-  | .limitReached _ _ => .limitReached
-
-instance : ToString RunOutcome where
-  toString
-    | .result v => toString v
-    | .otherHalt r => s!"<halt: {r}>"
-    | .limitReached => "<limitReached>"
-
-def outcomesMatch : RunOutcome → RunOutcome → Bool
-  | .result a, .result b => a == b
-  | _, _ => false
-
-/-- Load and assemble one `.asm` file, failing loudly (this harness's whole
-corpus is meant to always assemble; an `AsmError` here is itself a bug in
-the corpus, not a possible verdict). -/
-def loadProgram (path : String) : IO Program := do
-  let src ← IO.FS.readFile path
-  match assemble src with
-  | .ok prog => pure prog
-  | .error e => throw (IO.userError s!"{path}: assemble failed: {repr e}")
 
 structure CaseResult where
-  name : String
-  mismatches : List (Int × Int × RunOutcome × RunOutcome)
-  actuallyEquivalent : Bool   -- true iff zero mismatches across all test vectors
+  ok : Bool
+  lines : List String
 
-def runCase (c : EquivCase) (fuel : Nat) : IO CaseResult := do
-  let base ← loadProgram c.basePath
-  let variant ← loadProgram c.variantPath
-  let mismatches := testVectors.filterMap fun (a0, a1) =>
-    let rb := runOne base a0 a1 fuel
-    let rv := runOne variant a0 a1 fuel
-    if outcomesMatch rb rv then none else some (a0, a1, rb, rv)
-  pure { name := c.name, mismatches := mismatches, actuallyEquivalent := mismatches.isEmpty }
+/-- Test one case with the `EquivCheck` engine (edge values and random inputs, the same start states,
+end and observation as the theorems), after checking that the files are the embedded programs. -/
+def runCase (c : EquivCase) (nRandom : Nat) : IO CaseResult := do
+  let mut lines : List String := []
+  let mut ok := true
+  -- the proved programs are the files (an empty path: the program exists only embedded): same
+  -- text, and the assembler gives the same image
+  let files := [(c.basePath, c.spec.progA), (c.variantPath, c.spec.progB)].filter (·.1 != "")
+  for (path, embedded) in files do
+    let src ← IO.FS.readFile path
+    if src != embedded.text then
+      ok := false; lines := lines ++ [s!"FAIL  {path} differs from the text embedded in Semantics/Equiv/Examples.lean"]
+    match Equiv.codeOf src with
+    | .ok code =>
+      if !(decide (code = embedded.code)) then
+        ok := false; lines := lines ++ [s!"FAIL  {path}: the assembler's image differs from the embedded one"]
+    | .error e => ok := false; lines := lines ++ [s!"FAIL  {path}: {e}"]
+  -- the embedded text assembles to the embedded image
+  for embedded in [c.spec.progA, c.spec.progB] do
+    match Equiv.codeOf embedded.text with
+    | .ok code =>
+      if !(decide (code = embedded.code)) then
+        ok := false; lines := lines ++ ["FAIL  an embedded program's text no longer assembles to its image"]
+    | .error e => ok := false; lines := lines ++ [s!"FAIL  embedded program: {e}"]
+  let r := Equiv.Check.check c.spec c.basePath c.variantPath nRandom 0x5EED
+  let diffs := r.tested.differences ++ r.statistical.differences
+  let n := r.tested.inputs + r.statistical.inputs
+  if diffs.isEmpty then
+    lines := lines ++ [s!"   tested: no difference in {n} inputs ({r.tested.inputs} edge, {r.statistical.inputs} random)"]
+  else
+    lines := lines ++ [s!"   tested: {diffs.length} difference(s) in {n} inputs, e.g.:"]
+    for d in diffs.take 4 do
+      lines := lines ++ [s!"     {Equiv.Check.showInput d.input}: base {d.a.describe}; variant {d.b.describe}"]
+  if r.tested.unfinished + r.statistical.unfinished > 0 then
+    ok := false; lines := lines ++ ["FAIL  a run did not finish"]
+  if diffs.isEmpty != c.expectEquivalent then ok := false
+  lines := lines ++ [s!"   proved in Lean (kernel-checked, all inputs): {c.theorem_}"]
+  pure { ok, lines }
 
 /-! ## Expected-output programs (`tests/asm/*.asm`)
 
@@ -345,27 +335,18 @@ def manualCheck : IO Bool := do
   pure (st.mismatches == 0)
 
 def main : IO UInt32 := do
-  let fuel := 1000
   let mut allOk := true
   for c in corpus do
-    let r ← runCase c fuel
-    let verdictOk := r.actuallyEquivalent == c.expectEquivalent
-    allOk := allOk && verdictOk
+    let r ← runCase c 2000
+    allOk := allOk && r.ok
     let kind := if c.expectEquivalent then "claimed equivalent" else "claimed DIFFERENT (deliberate bug)"
     IO.println s!"== {c.name} ({kind}) =="
     IO.println s!"   {c.note}"
-    IO.println s!"   base={c.basePath}"
-    IO.println s!"   variant={c.variantPath}"
-    if r.mismatches.isEmpty then
-      IO.println s!"   no mismatches across {testVectors.length} inputs"
-    else
-      IO.println s!"   {r.mismatches.length} mismatch(es) across {testVectors.length} inputs:"
-      for (a0, a1, rb, rv) in r.mismatches.take 8 do
-        IO.println s!"     a0={a0} a1={a1}: base={rb} variant={rv}"
-      if r.mismatches.length > 8 then
-        IO.println s!"     ... and {r.mismatches.length - 8} more"
-    let status := if verdictOk then "PASS" else "FAIL (unexpected!)"
-    IO.println s!"   verdict: {status}"
+    if c.basePath != "" then
+      IO.println s!"   base={c.basePath}"
+      IO.println s!"   variant={c.variantPath}"
+    for l in r.lines do IO.println l
+    IO.println s!"   verdict: {if r.ok then "PASS" else "FAIL (unexpected!)"}"
   IO.println ""
   -- expected-output programs
   let entries ← System.FilePath.readDir "tests/asm"

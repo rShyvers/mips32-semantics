@@ -47,3 +47,9 @@ root = "EquivHarness"
 name = "MipsRun"
 root = "MipsRun"
 
+
+# Not in `defaultTargets` (see `MipsRun` above). `lake exe EquivCheck A.asm B.asm --in a0:i32 --out t9`:
+# test two programs for equivalence, report by level, write/check a Lean proof (Semantics/Equiv/Check.lean).
+[[lean_exe]]
+name = "EquivCheck"
+root = "EquivCheck"

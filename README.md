@@ -57,6 +57,44 @@ Earlier releases (R5, R3, R2, R1) are planned as profiles of this model.
 - Trust rests on the 221 statements in `Semantics/Statements.lean` plus the definitions they mention: the model
   files, `Semantics/Manual/*`, `Semantics/Refine/Defs.lean` and `Semantics/FpOpsSpec.lean`.
 
+## Proving programs equivalent
+
+`Semantics/Equiv/` checks two MIPS programs against each other on the model. A pair is an `EquivSpec`:
+two programs (assembly text, assembled by the project assembler), the input registers with their
+admissible values (`any`, `signed lo hi`, `unsigned lo hi`, `nonzero`), and the output registers.
+`spec.Holds` says: for every admissible input, from any states with the two programs loaded and holding
+that input, both runs end (at the program's last instruction, or at the first exception) with the
+same outcome (equal output registers, or the same `ExcCode`). `spec.Refuted` gives an input where the
+outcomes differ. One soundness theorem (`Ends.sound`) connects the symbolic executor to `step`.
+
+```lean
+def mulConst5 : EquivSpec where
+  progA := mulConst5Base        -- asm! "…li $t1, 5; mul $t9, $a0, $t1…"  (tests/equiv/mul_const5_base.asm)
+  progB := mulConst5ShiftAdd    -- asm! "…sll $t0, $a0, 2; addu $t9, $t0, $a0…"
+  inputs := [(a0, .any)]
+  outputs := [t9]
+
+theorem mul_const5_equiv : mulConst5.Holds := by equiv_prove
+```
+
+`Semantics/Equiv/Examples.lean` proves the five correct `tests/equiv` pairs for all inputs and refutes
+the two deliberately wrong ones with a concrete input; `EquivHarness` tests the same pairs. Tactics:
+`equiv_prove` (straight-line code and forward branches), `equiv_refute [(reg, value)]`,
+`equiv_prove_enum r lo hi` (an input with a small declared range), `equiv_prove_loop` (a loop, with a
+user-supplied invariant and measure).
+
+### Check two functions for equivalence
+
+```sh
+lake exe EquivCheck A.asm B.asm --in a0:i32 --in a1:u32[0,100] --out t9
+lake exe EquivCheck A.asm B.asm --in a0:i32 --out t9 --prove --json report.json
+```
+
+The report keeps its levels apart: Tested (edge values), Statistical (random inputs, seed), Rule coverage
+(instructions executed), Proved (the Lean file it writes, `equiv_prove` or `equiv_refute` with the first
+difference, checked with `lake env lean` under `--prove`, with its `#print axioms`). Each difference is
+listed with its input and both outcomes.
+
 ## Instruction coverage
 
 `python3 scripts/trace.py --readme` generates this table, and the gate fails if it is stale. The per-instruction

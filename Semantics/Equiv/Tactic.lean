@@ -1,0 +1,282 @@
+import Lean.Elab.Tactic
+import Semantics.Equiv.Loader
+import Semantics.Equiv.Loop
+
+/-!
+# Equiv.Tactic — symbolic execution by evaluation
+
+The tactics prove `EquivSpec.Holds` / `EquivSpec.Refuted` through `holds_of_ends`,
+`refuted_of_ends`, `holds_of_enum` and the loop rule `Ends.loop`. What they do is evaluation:
+
+* `equiv_whnf`: replace the goal by its weak head normal form (with the discriminants of a stuck
+  `match` reduced too). On `match astep c a with …` this runs the abstract machine one instruction.
+* `equiv_step` / `equiv_run`: at the exit take `Ends.exit` (`decide` proves `pc = exit`); otherwise
+  `Ends.step` and evaluate; inside a loop segment the same with `Seg.*`, stopping at the loop head;
+  when the evaluation is stuck on a condition that depends on the inputs (a branch, an overflow
+  check), `equiv_split` cases on it (deciding it with `decide` when it is closed, and discarding a
+  case whose condition is impossible once the register reads are evaluated).
+* `equiv_prove` (straight-line code and forward branches), `equiv_refute [(r, v), …]` (a concrete
+  input; everything is evaluation), `equiv_prove_enum r lo hi` (tier 2: enumerate a small declared
+  range of one input; six values of a loop counter take about 15 s), `equiv_prove_loop` (tier 3: a
+  loop in program A with a user invariant and measure). Each ends with a controlled `simp_all only`
+  (`equiv_simp`) and `bv_omega`; goals they cannot close are left to the user, stated over the input
+  values `x r` (and, for loops, the register values at the loop head).
+
+Every step is checked by the kernel: `decide` and the `whnf` replacements are definitional unfolding
+of `astep`, whose soundness is `Ends.sound`.
+
+Limits: the executor knows the instructions of `simpleOp`/`branchOp` (no loads/stores, no FPU, no
+compact branches, no `jal`/`jr`); `equiv_prove_loop` handles one loop, in program A (B is run after A
+by plain symbolic execution); no invariant inference.
+-/
+
+namespace Equiv
+
+open Lean Elab Tactic Meta
+
+/-- `whnf` at transparency `all`; if the evaluation fails (e.g. it hits the recursion limit on a
+closed arithmetic condition), the term unchanged. -/
+def whnfSafe (e : Expr) : MetaM Expr :=
+  tryCatchRuntimeEx (withTransparency .all <| whnf e) (fun _ => pure e)
+
+/-- Weak head normal form that also reduces the discriminants of a stuck `match` (bounded depth),
+stopping at `if-then-else`: a stuck evaluation of the abstract machine then shows the condition it
+is stuck on, which `split` can case on. A stuck application of one of this framework's definitions
+(`astep`, …) is unfolded once by delta, so that its own stuck `match` becomes visible. -/
+def deepHead : Nat → Expr → MetaM Expr
+  | 0, e => pure e
+  | n + 1, e => do
+    if e.isAppOf ``ite || e.isAppOf ``dite then return e
+    let e1 ← whnfSafe e
+    match ← matchMatcherApp? e1 with
+    | some app =>
+      let mut changed := false
+      let mut discrs := #[]
+      for d in app.discrs do
+        let d' ← deepHead n d
+        if d' != d then changed := true
+        discrs := discrs.push d'
+      if !changed then return e1
+      let e' := { app with discrs := discrs }.toExpr
+      let e'' ← whnfSafe e'
+      if e'' != e' then deepHead n e'' else return e'
+    | none =>
+      let ours := match e1.getAppFn.constName? with
+        | some c => c.getRoot == `Equiv
+        | none => false
+      if !ours then return e1
+      match ← withTransparency .all <| delta? e1 with
+      | some e2 =>
+        let e2 ← whnfCore e2
+        if e2 != e1 then deepHead n e2 else return e1
+      | none => return e1
+
+/-- Replace the main goal by `deepHead` of it. Fails if nothing changes. -/
+elab "equiv_whnf" : tactic => liftMetaTactic1 fun g => do
+  let t ← g.getType
+  let t' ← deepHead 64 t
+  if t' == t then throwError "equiv_whnf: no progress"
+  g.replaceTargetDefEq t'
+
+/-- Unfold the `EquivSpec` constant of a goal `EquivSpec.Holds spec` / `EquivSpec.Refuted spec`. -/
+elab "equiv_unfold_spec" : tactic => do
+  let t ← getMainTarget
+  let t ← whnfR t
+  let some e := t.getAppArgs.back? | throwError "equiv_unfold_spec: unexpected goal"
+  if let .const n _ := e.getAppFn then
+    evalTactic (← `(tactic| unfold $(mkIdent n):ident))
+
+/-- The simp set that evaluates reads of the abstract register file (`wr`, `zeroR`, `withInputs`,
+register numbers, literal immediates and register names). Used on branch conditions. -/
+macro "equiv_regs_simp" loc:(Lean.Parser.Tactic.location)? : tactic => `(tactic|
+  simp only [Equiv.wr, Equiv.zeroR, Equiv.EquivSpec.withInputs, _root_.regIdx, BitVec.toNat_ofNat,
+    Nat.reducePow, Nat.reduceMod, Fin.reduceOfNat, Fin.reduceEq, Fin.isValue, ↓reduceIte,
+    Fin.ofNat_zero, ne_eq, not_true_eq_false, not_false_eq_true, and_true, and_false, true_and,
+    false_and, List.any_cons, List.any_nil, Fin.reduceBEq, Bool.or_self, Bool.or_false, Bool.or_true,
+    Bool.false_eq_true, BEq.rfl, beq_iff_eq, BitVec.reduceAdd, BitVec.reduceSub, BitVec.reduceMul,
+    _root_.signExt16, _root_.zeroExt16, BitVec.reduceSignExtend, BitVec.reduceHShiftLeft,
+    BitVec.reduceExtractLsb', BitVec.reduceExtractLsb, BitVec.reduceSetWidth, BitVec.reduceEq,
+    BitVec.reduceBEq, BitVec.reduceToNat, BitVec.reduceSShiftRight, BitVec.reduceZeroExtend, BitVec.extractLsb_ofNat, BitVec.reduceOr,
+    BitVec.reduceAnd, Equiv.Reg.zero, Equiv.Reg.at, Equiv.Reg.v0, Equiv.Reg.v1, Equiv.Reg.a0,
+    Equiv.Reg.a1, Equiv.Reg.a2, Equiv.Reg.a3, Equiv.Reg.t0, Equiv.Reg.t1, Equiv.Reg.t2, Equiv.Reg.t3,
+    Equiv.Reg.t4, Equiv.Reg.t5, Equiv.Reg.t6, Equiv.Reg.t7, Equiv.Reg.s0, Equiv.Reg.s1, Equiv.Reg.s2,
+    Equiv.Reg.s3, Equiv.Reg.s4, Equiv.Reg.s5, Equiv.Reg.s6, Equiv.Reg.s7, Equiv.Reg.t8, Equiv.Reg.t9,
+    Equiv.Reg.k0, Equiv.Reg.k1, Equiv.Reg.gp, Equiv.Reg.sp, Equiv.Reg.fp, Equiv.Reg.ra,
+    Equiv.inputOf, List.lookup, Option.getD_some, Nat.reduceSub, Nat.reduceShiftRight, BitVec.reduceOfNat, Nat.reduceAdd] $(loc)?)
+
+/-- The first `if-then-else` in the goal (outermost first): if its condition is closed, decide it
+(`decide`, kernel evaluation) and take that branch; otherwise case-split on it, simplify that `if` in
+both cases, and evaluate the register reads in the new hypothesis (`equiv_regs_simp`), which closes a
+case whose condition is impossible (e.g. a loop counter that is known in this run). -/
+elab "equiv_split" : tactic => withMainContext do
+  let t ← getMainTarget
+  let some e := t.find? (fun e => e.isAppOfArity ``ite 5 && !e.hasLooseBVars)
+    | throwError "equiv_split: no if-then-else in the goal"
+  let stx ← Term.exprToSyntax (e.getArg! 1)
+  evalTactic (← `(tactic| first
+    | (have h_dec : $stx := by decide
+       simp only [h_dec, ↓reduceIte])
+    | (have h_dec : ¬ $stx := by decide
+       simp only [h_dec, ↓reduceIte])
+    | (by_cases h_split : $stx <;> simp only [h_split, ↓reduceIte, not_false_eq_true] <;>
+       try equiv_regs_simp at h_split)))
+
+/-- One step of the symbolic execution (see `equiv_run`). -/
+macro "equiv_step" : tactic => `(tactic|
+  (first
+    | (refine Equiv.Ends.exit ?pc ?_
+       case pc => (dsimp only; decide)
+       try equiv_whnf
+       try dsimp only)
+    | (refine Equiv.Ends.step ?pc ?_
+       case pc => (dsimp only; decide)
+       equiv_whnf
+       try dsimp only)
+    | (refine Equiv.Seg.exit ?pc ?_
+       case pc => (dsimp only; decide)
+       try equiv_whnf
+       try dsimp only)
+    | (refine Equiv.Seg.cut ?ne ?pc ?pb ?_
+       case ne => (dsimp only; decide)
+       case pc => (dsimp only; decide)
+       case pb => rfl
+       try dsimp only)
+    | (refine Equiv.Seg.step ?pc ?_
+       case pc => (dsimp only; decide)
+       equiv_whnf
+       try dsimp only)
+    | (equiv_split <;> (try equiv_whnf) <;> (try dsimp only))))
+
+/-- Symbolically execute: apply `equiv_step` to every goal until no goal makes progress. An
+iterative worklist (not `repeat'`), so that long runs do not exhaust the recursion depth; at most
+`20000` steps (a loop whose trip count depends on a symbolic input would otherwise unroll
+without end: use `equiv_prove_enum` or `equiv_prove_loop`). -/
+elab "equiv_run" : tactic => do
+  let mut pending := (← getGoals)
+  let mut finished : Array MVarId := #[]
+  for _ in [0:20000] do
+    match pending with
+    | [] => break
+    | g :: rest =>
+      if ← g.isAssigned then
+        pending := rest
+      else
+        setGoals [g]
+        let saved ← saveState
+        let ok ← tryCatchRuntimeEx (do evalTactic (← `(tactic| equiv_step)); pure true)
+          (fun _ => do saved.restore; pure false)
+        if ok then
+          pending := (← getGoals) ++ rest
+        else
+          finished := finished.push g
+          pending := rest
+  setGoals (finished.toList ++ pending)
+
+/-- The simp set that turns the outcomes of the abstract runs into equations over the input values:
+the outcome constructors, the register writes `wr`, the start register file, register numbers,
+immediates. -/
+macro "equiv_simp" : tactic => `(tactic|
+  simp_all only [Equiv.AEnd.observe, List.map_cons, List.map_nil, Outcome.exit.injEq,
+    Outcome.exception.injEq, List.cons.injEq, and_true, true_and, reduceCtorEq, Equiv.InputType.admits,
+    decide_eq_true_eq, BitVec.or_zero, BitVec.zero_or, ← BitVec.neg_eq_not_add, ite_eq_right_iff, ite_eq_left_iff,
+    imp_false, Equiv.wr, Equiv.zeroR, Equiv.EquivSpec.withInputs, _root_.regIdx, BitVec.toNat_ofNat,
+    Nat.reducePow, Nat.reduceMod, Fin.reduceOfNat, Fin.reduceEq, Fin.isValue, ↓reduceIte,
+    Fin.ofNat_zero, ne_eq, not_true_eq_false, not_false_eq_true, and_true, and_false, true_and,
+    false_and, List.any_cons, List.any_nil, Fin.reduceBEq, Bool.or_self, Bool.or_false, Bool.or_true,
+    Bool.false_eq_true, BEq.rfl, beq_iff_eq, BitVec.reduceAdd, BitVec.reduceSub, BitVec.reduceMul,
+    _root_.signExt16, _root_.zeroExt16, BitVec.reduceSignExtend, BitVec.reduceHShiftLeft,
+    BitVec.reduceExtractLsb', BitVec.reduceExtractLsb, BitVec.reduceSetWidth, BitVec.reduceEq,
+    BitVec.reduceBEq, BitVec.reduceToNat, BitVec.reduceSShiftRight, BitVec.reduceZeroExtend, BitVec.extractLsb_ofNat, BitVec.reduceOr,
+    BitVec.reduceAnd, Equiv.Reg.zero, Equiv.Reg.at, Equiv.Reg.v0, Equiv.Reg.v1, Equiv.Reg.a0,
+    Equiv.Reg.a1, Equiv.Reg.a2, Equiv.Reg.a3, Equiv.Reg.t0, Equiv.Reg.t1, Equiv.Reg.t2, Equiv.Reg.t3,
+    Equiv.Reg.t4, Equiv.Reg.t5, Equiv.Reg.t6, Equiv.Reg.t7, Equiv.Reg.s0, Equiv.Reg.s1, Equiv.Reg.s2,
+    Equiv.Reg.s3, Equiv.Reg.s4, Equiv.Reg.s5, Equiv.Reg.s6, Equiv.Reg.s7, Equiv.Reg.t8, Equiv.Reg.t9,
+    Equiv.Reg.k0, Equiv.Reg.k1, Equiv.Reg.gp, Equiv.Reg.sp, Equiv.Reg.fp, Equiv.Reg.ra,
+    Equiv.inputOf, List.lookup, Option.getD_some, Nat.reduceSub, Nat.reduceShiftRight, BitVec.reduceOfNat, Nat.reduceAdd])
+
+/-- Close a goal about signed overflow / signed comparisons through `toInt` and `omega`. -/
+macro "equiv_int" : tactic => `(tactic| (
+  simp only [_root_.addOverflows, _root_.subOverflows, _root_.asSigned, decide_eq_true_eq,
+    decide_eq_false_iff_not, BitVec.toInt_add, BitVec.toInt_sub, Int.bmod_def] at *
+  have := BitVec.toInt_lt (x := (0 : BitVec 32))
+  omega))
+
+/-- **Prove `spec.Holds`**: unfold the spec, reduce to the abstract runs (`holds_of_ends`), run both
+programs symbolically, and close the outcome equations with `simp`/`bv_omega`. Goals that remain are
+facts about the input values `x r`. -/
+macro "equiv_prove" : tactic => `(tactic| (
+  equiv_unfold_spec
+  apply Equiv.EquivSpec.holds_of_ends _ (by decide) (by decide)
+  intro x hx RA RB
+  simp only [Equiv.EquivSpec.Admissible, List.forall_mem_cons, List.not_mem_nil,
+    false_implies, implies_true, and_true, Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx ⊢
+  equiv_run
+  all_goals (try equiv_simp)
+  all_goals (try bv_omega)
+  all_goals (try equiv_int)))
+
+/-- **Prove `spec.Refuted` from a concrete input** `l` (a list of (register, value) pairs; every
+other register 0): reduce to the abstract runs from those register values (`refuted_of_ends`), run
+both programs (everything is concrete, so the run is evaluation), and show the outcomes differ. -/
+macro "equiv_refute " l:term : tactic => `(tactic| (
+  equiv_unfold_spec
+  apply Equiv.EquivSpec.refuted_of_ends _ (by decide) (by decide) (by decide) (by decide)
+    (Equiv.inputOf $l) (by decide) (by decide)
+  simp only [Equiv.EquivSpec.AbsDiffer, Equiv.EquivSpec.start]
+  equiv_run
+  all_goals equiv_simp
+  all_goals decide))
+
+/-- **Prove `spec.Holds` when program A has a loop** (tier 3): `head` is the address of A's loop head,
+`inv x R` the invariant on A's register values `R` at the head for the input `x`, `measure x R` a
+natural number that every iteration decreases. The tactic runs A to the head (`Ends.ofSeg`), applies
+the loop rule (`Ends.loop`), runs the body symbolically — on leaving the loop it goes on to the exit
+and then runs program B — and simplifies. What remains are the arithmetic obligations: the invariant
+at entry, the invariant and the decrease after one iteration, and the outcome equality at the exit
+(given the invariant and the exit condition). -/
+syntax "equiv_prove_loop" "(" &"head" " := " term ")" "(" &"inv" " := " term ")"
+  "(" &"measure" " := " term ")" : tactic
+
+macro_rules
+  | `(tactic| equiv_prove_loop (head := $h) (inv := $J) (measure := $m)) => `(tactic| (
+    equiv_unfold_spec
+    apply Equiv.EquivSpec.holds_of_ends _ (by decide) (by decide)
+    intro x hx RA RB
+    simp only [Equiv.EquivSpec.Admissible, List.forall_mem_cons, List.not_mem_nil,
+      false_implies, implies_true, and_true, Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx ⊢
+    refine Equiv.Ends.ofSeg (cut := $h)
+      (Q := fun a => a.regs 0 = 0#32 ∧ $J x a.regs) ?loop ?entry
+    case' loop =>
+      rintro ⟨pc, pb, R⟩ hpc hpb ⟨h0, hJ⟩
+      simp only at hpc hpb h0 hJ
+      subst hpc hpb
+      refine Equiv.Ends.loop $h ($J x) ($m x) (by decide) ?_ R h0 hJ
+      intro R hJ
+      equiv_whnf
+      equiv_run
+    case' entry => equiv_run
+    all_goals (try equiv_simp)
+    all_goals (try bv_omega)))
+
+/-- **Prove `spec.Holds` by enumerating one input** (tier 2): the input `r` is declared
+`.unsigned lo hi` in the spec; the claim is split into one claim per value, each proved by symbolic
+execution with that value (a loop bounded by it is unrolled). Practical for ranges of a few dozen
+values. -/
+syntax "equiv_prove_enum " term:max term:max term:max : tactic
+
+macro_rules
+  | `(tactic| equiv_prove_enum $r $lo $hi) => `(tactic| (
+    equiv_unfold_spec
+    apply Equiv.EquivSpec.holds_of_enum _ (by decide) (by decide) $r $lo $hi (by decide)
+    simp only [List.range', List.forall_mem_cons, List.not_mem_nil, false_implies, implies_true,
+      and_true, Nat.reduceAdd, Nat.reduceSub]
+    and_intros
+    all_goals (
+      intro x hx RA RB
+      simp only [Equiv.EquivSpec.Admissible, List.forall_mem_cons, List.not_mem_nil,
+        false_implies, implies_true, and_true, Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx ⊢
+      equiv_run)
+    all_goals (try equiv_simp)
+    all_goals (try bv_omega)))
+
+end Equiv
