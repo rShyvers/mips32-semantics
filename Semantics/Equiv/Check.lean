@@ -7,8 +7,9 @@ import Semantics.Equiv.Loader
 # Equiv.Check — the executable side: test two programs, report, emit a proof file
 
 The engine of `lake exe EquivCheck` and of `EquivHarness`. It runs both programs with the model's
-own `step` from the **same start states the theorems quantify over** (`setRegs (load c.image) x`,
-which `Loaded.exists` proves `Loaded`) to the **same end** (`Finishes`: the exit, or the first step
+own `step` from the **same start states the theorems quantify over** (the hosted loader's state with
+the program and the input memory words loaded and the registers set, which `Loaded.exists` proves
+`Loaded`) to the **same end** (`Finishes`: the exit, or the first step
 that takes an exception) and compares the **same observation** (`observe`). It never decides
 anything by itself about all inputs: the levels of the report are kept apart.
 
@@ -40,7 +41,10 @@ def RunResult.outcome? : RunResult → Option Outcome
   | .didNotFinish _ => none
 
 def RunResult.describe : RunResult → String
-  | .finished (.exit vs) n => s!"exit after {n} steps, outputs {vs.map (fun v => s!"0x{(v.toHex)}")}"
+  | .finished (.exit vs ms) n =>
+    s!"exit after {n} steps, outputs {vs.map (fun v => s!"0x{(v.toHex)}")}" ++
+      (if ms.isEmpty then "" else
+        s!", memory {ms.map fun (b : Option UInt8) => match b with | some b => s!"{b.toNat}" | none => "AdEL"}")
   | .finished (.exception c) n => s!"exception ExcCode {c.toNat} after {n} steps"
   | .didNotFinish f => s!"did not finish within {f} steps"
 
@@ -50,21 +54,23 @@ def ctorName (i : Instruction) : String :=
 
 /-- Step from `s` until `pc` reaches the exit (first time) or a step takes an exception
 (`Finishes`), collecting the constructors executed. -/
-def runToEnd (c : Code) (outs : List Reg) : Nat → Nat → State → List String → RunResult × List String
+def runToEnd (c : Code) (outs : List Reg) (memOut : List (W32 × Nat)) :
+    Nat → Nat → State → List String → RunResult × List String
   | 0, n, _, cov => (.didNotFinish n, cov)
   | fuel + 1, n, s, cov =>
-    if s.pc = c.exit then (.finished (observe outs s) n, cov)
+    if s.pc = c.exit then (.finished (observe outs memOut s) n, cov)
     else
       let cov := match readMemWord s s.pc |>.bind decode with
         | some i => let k := ctorName i; if cov.contains k then cov else k :: cov
         | none => cov
       let s' := step s
-      if s'.cp0Status &&& statusExlMask ≠ 0#32 then (.finished (observe outs s') (n + 1), cov)
-      else runToEnd c outs fuel (n + 1) s' cov
+      if s'.cp0Status &&& statusExlMask ≠ 0#32 then (.finished (observe outs memOut s') (n + 1), cov)
+      else runToEnd c outs memOut fuel (n + 1) s' cov
 
-/-- The start state for the input `x`: the hosted loader's state of `c` with every register but
-`$zero` set from `x` (`Loaded.exists`). -/
-def startState (c : Code) (x : Reg → W32) : State := setRegs (load c.image) x
+/-- The start state for the input `x`, `xm`: the hosted loader's state of `c` with the input memory
+words loaded and every register but `$zero` set from `x` (`Loaded.exists`). -/
+def startState (spec : EquivSpec) (c : Code) (x : Reg → W32) (xm : W32 → W32) : State :=
+  setRegs (load (imageOf (c.pairs ++ spec.dataOf xm))) x
 
 /-! ## Inputs -/
 
@@ -110,6 +116,8 @@ def _root_.Equiv.InputType.random (ty : InputType) (seed : UInt64) : W32 × UInt
 /-- One difference: the input and both results. -/
 structure Difference where
   input : List (Reg × W32)
+  /-- the input memory words (address, value) -/
+  mem : List (W32 × W32)
   /-- the values of the other registers in that run (non-zero ones only) -/
   others : List (Reg × W32)
   a : RunResult
@@ -149,7 +157,8 @@ def _root_.Equiv.InputType.describe : InputType → String
   | .nonzero => "any non-zero word"
 
 /-- Run both programs on the inputs; collect differences and coverage. -/
-def runLevel (spec : EquivSpec) (name scope : String) (inputs : List (List (Reg × W32)))
+def runLevel (spec : EquivSpec) (name scope : String)
+    (inputs : List (List (Reg × W32) × List (W32 × W32)))
     (others : List (Reg → W32)) (covA covB : List String) : Level × List String × List String :=
   Id.run do
     let mut diffs : List Difference := []
@@ -157,14 +166,15 @@ def runLevel (spec : EquivSpec) (name scope : String) (inputs : List (List (Reg 
     let mut cA := covA
     let mut cB := covB
     let mut k := 0
-    for inp in inputs do
+    for (inp, mem) in inputs do
       let oth := others.getD k (fun _ => 0#32)
       k := k + 1
       let x := assign inp oth
-      let (ra, ca) := runToEnd spec.progA.code spec.outputs spec.fuel 0
-        (startState spec.progA.code x) cA
-      let (rb, cb) := runToEnd spec.progB.code spec.outputs spec.fuel 0
-        (startState spec.progB.code x) cB
+      let xm := memOf mem
+      let (ra, ca) := runToEnd spec.progA.code spec.outputs spec.memOut spec.fuel 0
+        (startState spec spec.progA.code x xm) cA
+      let (rb, cb) := runToEnd spec.progB.code spec.outputs spec.memOut spec.fuel 0
+        (startState spec spec.progB.code x xm) cB
       cA := ca
       cB := cb
       match ra.outcome?, rb.outcome? with
@@ -172,15 +182,24 @@ def runLevel (spec : EquivSpec) (name scope : String) (inputs : List (List (Reg 
         if oa != ob then
           let others := (List.finRange 32).filterMap fun j =>
             if j = 0 || inp.any (·.1 == j) || oth j == 0#32 then none else some (j, oth j)
-          diffs := diffs ++ [{ input := inp, others, a := ra, b := rb }]
+          diffs := diffs ++ [{ input := inp, mem, others, a := ra, b := rb }]
       | _, _ => unfinished := unfinished + 1
     return ({ name, scope, inputs := inputs.length, differences := diffs, unfinished }, cA, cB)
 
+/-- Memory patterns for the edge level: for each `i`, every input word takes the `i`-th edge value
+of its type; and the words `1, 2, 3, …`. -/
+def memPatterns (spec : EquivSpec) : List (List (W32 × W32)) :=
+  if spec.memWords.isEmpty then [[]] else
+    let n := (spec.memWords.map fun p => p.2.edges.length).foldl max 1
+    ((List.range n).map fun i => spec.memWords.map fun p =>
+        (p.1, p.2.edges.getD (i % p.2.edges.length) 0#32)) ++
+      [(spec.memWords.zipIdx.map fun (p, k) => (p.1, BitVec.ofNat 32 (k + 1)))]
+
 /-- Random inputs and random other registers. -/
-def randomInputs (ins : List (Reg × InputType)) (n : Nat) (seed : UInt64) :
-    List (List (Reg × W32)) × List (Reg → W32) := Id.run do
+def randomInputs (ins : List (Reg × InputType)) (memWords : List (W32 × InputType)) (n : Nat)
+    (seed : UInt64) : List (List (Reg × W32) × List (W32 × W32)) × List (Reg → W32) := Id.run do
   let mut s := if seed = 0 then 0x9E3779B97F4A7C15 else seed
-  let mut res : List (List (Reg × W32)) := []
+  let mut res : List (List (Reg × W32) × List (W32 × W32)) := []
   let mut oth : List (Reg → W32) := []
   for _ in [0:n] do
     let mut one : List (Reg × W32) := []
@@ -193,7 +212,12 @@ def randomInputs (ins : List (Reg × InputType)) (n : Nat) (seed : UInt64) :
       s := xorshift s
       regs := regs.push (BitVec.ofNat 32 s.toNat)
     let regsF : Reg → W32 := fun j => regs.getD j.val 0#32
-    res := res ++ [one]
+    let mut mem : List (W32 × W32) := []
+    for (va, ty) in memWords do
+      let (v, s') := ty.random s
+      s := s'
+      mem := mem ++ [(va, v)]
+    res := res ++ [(one, mem)]
     oth := oth ++ [regsF]
   return (res, oth)
 
@@ -221,11 +245,11 @@ def proofTactic (spec : EquivSpec) : Option String :=
     match spec.inputs.find? (fun p => match p.2 with
         | .unsigned lo hi => hi - lo ≤ 64 | _ => false) with
     | some (r, .unsigned lo hi) => some s!"equiv_prove_enum {r.val} {lo} {hi}"
-    | _ => none
+    | _ => if spec.inputs.isEmpty then some "equiv_prove" else none
 
 /-- The Lean text of a spec with the proof attempt (`equiv_prove`, or `equiv_refute` with `cex`). -/
-def leanFile (srcA srcB : String) (spec : EquivSpec) (thm : String) (cex : Option (List (Reg × W32))) :
-    String :=
+def leanFile (srcA srcB : String) (spec : EquivSpec) (thm : String)
+    (cex : Option (List (Reg × W32) × List (W32 × W32))) : String :=
   let raw (t : String) : String :=
     let hashes := (List.range 8).find? (fun n => !(t.splitOn ("\"" ++ "".pushn '#' (n + 1))).length > 1)
     let h := "".pushn '#' ((hashes.getD 8) + 1)
@@ -237,6 +261,9 @@ def leanFile (srcA srcB : String) (spec : EquivSpec) (thm : String) (cex : Optio
     | .nonzero => ".nonzero"
   let ins := ", ".intercalate (spec.inputs.map fun (r, t) => s!"({r.val}, {ty t})")
   let outs := ", ".intercalate (spec.outputs.map fun r => s!"{r.val}")
+  let memIn := ", ".intercalate (spec.memIn.map fun r =>
+    s!"\{ base := 0x{r.base.toHex}, words := {r.words}, ty := {ty r.ty} }")
+  let memOut := ", ".intercalate (spec.memOut.map fun (b, n) => s!"(0x{b.toHex}, {n})")
   let goal := match cex with
     | none => match proofTactic spec with
       | some tac => s!"theorem {thm} : spec.Holds := by
@@ -249,9 +276,10 @@ def leanFile (srcA srcB : String) (spec : EquivSpec) (thm : String) (cex : Optio
 -- theorem {thm} : spec.Holds := by
 --   equiv_prove_loop (head := <loop head address>) (inv := fun x R => …) (measure := fun x R => …)
 theorem {thm} : True := trivial"
-    | some l =>
+    | some (l, m) =>
       let vs := ", ".intercalate (l.map fun (p : Reg × W32) => s!"({p.1.val}, 0x{p.2.toHex})")
-      s!"theorem {thm} : spec.Refuted := by equiv_refute [{vs}]"
+      let ms := ", ".intercalate (m.map fun (p : W32 × W32) => s!"(0x{p.1.toHex}, 0x{p.2.toHex})")
+      s!"theorem {thm} : spec.Refuted := by equiv_refute [{vs}] mem [{ms}]"
   s!"import Semantics.Equiv.Tactic
 import Semantics.Equiv.Source
 open Equiv
@@ -262,6 +290,8 @@ def spec : EquivSpec where
   progB := {raw srcB}
   inputs := [{ins}]
   outputs := [{outs}]
+  memIn := [{memIn}]
+  memOut := [{memOut}]
   fuel := {spec.fuel}
 
 {goal}
@@ -274,7 +304,7 @@ def Level.text (l : Level) : String :=
      else s!"{l.differences.length} DIFFERENCE(S)") ++
     (if l.unfinished > 0 then s!"; {l.unfinished} input(s) NOT COMPARED (a run did not finish within the fuel)" else "")
   let ds := l.differences.take 10 |>.map fun d =>
-    s!"    input {showInput d.input}\n      A: {d.a.describe}\n      B: {d.b.describe}"
+    s!"    input {if d.input.isEmpty then "-" else showInput d.input}{if d.mem.isEmpty then "" else ", memory " ++ ", ".intercalate (d.mem.map fun (a, v) => s!"[0x{a.toHex}]=0x{v.toHex}")}\n      A: {d.a.describe}\n      B: {d.b.describe}"
   "\n".intercalate (head :: ds)
 
 def goalsText (gs : List String) : String :=
@@ -283,8 +313,10 @@ def goalsText (gs : List String) : String :=
       String.join (gs.map fun g => "\n" ++ "\n".intercalate ((g.splitOn "\n").map ("      " ++ ·)))
 
 def Report.text (r : Report) : String :=
-  let ins := ", ".intercalate (r.spec.inputs.map fun (reg, t) => s!"${reg.val}: {t.describe}")
-  let outs := ", ".intercalate (r.spec.outputs.map fun reg => s!"${reg.val}")
+  let ins := ", ".intercalate ((r.spec.inputs.map fun (reg, t) => s!"${reg.val}: {t.describe}") ++
+    r.spec.memIn.map fun m => s!"memory {m.words} words at 0x{m.base.toHex}: {m.ty.describe}")
+  let outs := ", ".intercalate ((r.spec.outputs.map fun reg => s!"${reg.val}") ++
+    r.spec.memOut.map fun (b, n) => s!"memory {n} bytes at 0x{b.toHex}")
   let notRun (prog cov : List String) := prog.filter (fun k => !cov.contains k)
   s!"EquivCheck report: A = {r.nameA}, B = {r.nameB}
 SCOPE
@@ -292,8 +324,8 @@ SCOPE
   start: the hosted loader's state with the program at 0x00400000 and the registers set (Loaded:
          words in memory, pc at entry, not in a delay slot, Status.EXL = 0, no interrupt, not in standby)
   inputs: {ins}
-  observables: normal exit at the last instruction with output registers [{outs}], or the first
-         exception taken (Cause.ExcCode); memory is not observed
+  observables: normal exit at the last instruction with outputs [{outs}], or the first exception
+         taken (Cause.ExcCode); memory outside the declared output regions is not observed
   fuel: {r.spec.fuel} steps per run
 LEVELS (each with its own scope; none implies another)
   {r.tested.text}
@@ -337,9 +369,9 @@ def Report.json (r : Report) : Json :=
 
 /-- Test a spec (Tested + Statistical + coverage); the Proved level is filled by the caller. -/
 def check (spec : EquivSpec) (nameA nameB : String) (nRandom : Nat) (seed : UInt64) : Report :=
-  let edges := edgeInputs spec.inputs 4096
+  let edges := (edgeInputs spec.inputs 4096).flatMap (fun r => (memPatterns spec).map (r, ·)) |>.take 4096
   let (lt, cA, cB) := runLevel spec "Tested" "edge values of the declared input types" edges [] [] []
-  let (rnd, oth) := randomInputs spec.inputs nRandom seed
+  let (rnd, oth) := randomInputs spec.inputs spec.memWords nRandom seed
   let (ls, cA, cB) := runLevel spec "Statistical"
     s!"uniform random inputs under the declared types, other registers random, seed {seed}" rnd oth cA cB
   let prog (c : Code) := c.instrs.dropLast.foldl (fun acc i => let k := ctorName i
@@ -349,8 +381,8 @@ def check (spec : EquivSpec) (nameA nameB : String) (nRandom : Nat) (seed : UInt
     proved := "not attempted", theorem_ := "-", axioms := "" }
 
 /-- The first difference found, if any. -/
-def Report.firstDifference (r : Report) : Option (List (Reg × W32)) :=
-  (r.tested.differences ++ r.statistical.differences).head?.map (fun d => d.input ++ d.others)
+def Report.firstDifference (r : Report) : Option (List (Reg × W32) × List (W32 × W32)) :=
+  (r.tested.differences ++ r.statistical.differences).head?.map (fun d => (d.input ++ d.others, d.mem))
 
 /-! ## The command line -/
 
@@ -358,6 +390,18 @@ def Report.firstDifference (r : Report) : Option (List (Reg × W32)) :=
 def regNames : List String :=
   ["zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
    "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"]
+
+/-- A decimal or `0x` hexadecimal number. -/
+def parseNum (s : String) : Option Nat :=
+  if s.startsWith "0x" || s.startsWith "0X" then
+    let ds := ((s.drop 2).toString).toList
+    if ds.isEmpty then none else
+    ds.foldlM (fun acc ch =>
+      if '0' ≤ ch && ch ≤ '9' then some (acc * 16 + (ch.toNat - '0'.toNat))
+      else if 'a' ≤ ch && ch ≤ 'f' then some (acc * 16 + (ch.toNat - 'a'.toNat + 10))
+      else if 'A' ≤ ch && ch ≤ 'F' then some (acc * 16 + (ch.toNat - 'A'.toNat + 10))
+      else none) 0
+  else s.toNat?
 
 def parseReg (s : String) : Option Reg :=
   let s := if s.startsWith "$" then (s.drop 1).toString else s
@@ -389,8 +433,11 @@ def parseType (s : String) : Option InputType :=
 
 def usage : String :=
   "usage: lake exe EquivCheck A.asm B.asm --in REG:TYPE [--in ...] --out REG [--out ...]
+         [--mem-in BASE:WORDS[:TYPE]] [--mem-out BASE:BYTES]
          [--n N] [--seed S] [--fuel F] [--emit FILE.lean] [--prove] [--json FILE]
   TYPE: i32 (any word) | i32[lo,hi] (signed range) | u32[lo,hi] (unsigned range) | nz (non-zero)
+  --mem-in: an input memory region of WORDS words at BASE (contents of type TYPE, default i32);
+  --mem-out: an output memory region of BYTES bytes at BASE, compared at the exit.
   --prove writes the Lean file (default EquivCheckProof.lean) and checks it with `lake env lean`.
   --help prints this text.
   Exit code: 0 no difference found, 1 a difference found, 2 usage or assembly error."
@@ -402,6 +449,8 @@ structure Opts where
   n : Nat := 10000
   seed : UInt64 := 1
   fuel : Nat := 100000
+  memIn : List MemRegion := []
+  memOut : List (W32 × Nat) := []
   emit : Option String := none
   prove : Bool := false
   json : Option String := none
@@ -426,6 +475,24 @@ def parseArgs : List String → Opts → Except String Opts
   | "--fuel" :: v :: rest, o => match v.toNat? with
     | some n => parseArgs rest { o with fuel := n }
     | none => .error s!"bad --fuel {v}"
+  | "--mem-in" :: a :: rest, o =>
+    match a.splitOn ":" with
+    | b :: w :: tyl =>
+      match parseNum b, w.toNat? with
+      | some base, some words =>
+        let ty := match tyl with | [t] => parseType t | _ => some .any
+        match ty with
+        | some ty => parseArgs rest { o with memIn := o.memIn ++ [{ base := BitVec.ofNat 32 base, words, ty }] }
+        | none => .error s!"bad --mem-in {a}"
+      | _, _ => .error s!"bad --mem-in {a}"
+    | _ => .error s!"bad --mem-in {a}"
+  | "--mem-out" :: a :: rest, o =>
+    match a.splitOn ":" with
+    | [b, n] =>
+      match parseNum b, n.toNat? with
+      | some base, some bytes => parseArgs rest { o with memOut := o.memOut ++ [(BitVec.ofNat 32 base, bytes)] }
+      | _, _ => .error s!"bad --mem-out {a}"
+    | _ => .error s!"bad --mem-out {a}"
   | "--emit" :: f :: rest, o => parseArgs rest { o with emit := some f }
   | "--prove" :: rest, o => parseArgs rest { o with prove := true }
   | "--json" :: f :: rest, o => parseArgs rest { o with json := some f }
@@ -456,7 +523,7 @@ def openGoalsOf (text : String) : List String := Id.run do
 /-- Check the emitted Lean file with `lake env lean`: the status line, the `#print axioms` output and
 the goals left open. -/
 def runLean (file thm : String) : IO (String × String × List String) := do
-  let out ← IO.Process.output { cmd := "lake", args := #["env", "lean", file] }
+  let out ← IO.Process.output { cmd := "timeout", args := #["900", "lake", "env", "lean", file] }
   let text := out.stdout ++ out.stderr
   let axLine := ((text.splitOn "\n").find? (fun l => (l.splitOn "depends on axioms").length > 1)).getD ""
   let errs := (text.splitOn "\n").filter (fun l => (l.splitOn "error").length > 1)
@@ -479,7 +546,8 @@ def cli (args : List String) : IO UInt32 := do
   | .ok o =>
     match o.files with
     | [fa, fb] =>
-      if o.ins.isEmpty || o.outs.isEmpty then IO.eprintln usage; return 2
+      if (o.ins.isEmpty && o.memIn.isEmpty) || (o.outs.isEmpty && o.memOut.isEmpty) then
+        IO.eprintln usage; return 2
       let srcA ← IO.FS.readFile fa
       let srcB ← IO.FS.readFile fb
       match codeOf srcA, codeOf srcB with
@@ -487,7 +555,10 @@ def cli (args : List String) : IO UInt32 := do
       | _, .error e => IO.eprintln s!"{fb}: {e}"; pure 2
       | .ok ca, .ok cb =>
         let spec : EquivSpec := { progA := ⟨srcA, ca⟩, progB := ⟨srcB, cb⟩, inputs := o.ins,
-                                  outputs := o.outs, fuel := o.fuel }
+                                  outputs := o.outs, memIn := o.memIn, memOut := o.memOut, fuel := o.fuel }
+        let addrs := spec.memWords.map Prod.fst
+        if !(loadableAddrs (ca.pairs.map Prod.fst ++ addrs) && loadableAddrs (cb.pairs.map Prod.fst ++ addrs)) then
+          IO.eprintln "the input memory regions overlap a program, or are not word-aligned"; return 2
         let mut r := check spec fa fb o.n o.seed
         let cex := r.firstDifference
         let thm := if cex.isSome then "programs_refuted" else "programs_equivalent"

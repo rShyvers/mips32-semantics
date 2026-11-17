@@ -120,6 +120,25 @@ def corpus : List EquivCase :=
     , variantPath := "tests/equiv/sign_branchless.asm", expectEquivalent := true
     , note := "sign(x) via branches vs the branchless sra/srl idiom"
     , spec := signPair, theorem_ := "Equiv.Examples.sign_equiv : signPair.Holds", proof := sign_equiv }
+  , { name := "sum4", basePath := "tests/equiv/sum4_loop.asm"
+    , variantPath := "tests/equiv/sum4_unrolled.asm", expectEquivalent := true
+    , note := "sum of a 4-word input array: loop vs unrolled (input memory region)"
+    , spec := sum4, theorem_ := "Equiv.Examples.sum4_equiv : sum4.Holds", proof := sum4_equiv }
+  , { name := "memcpy4", basePath := "tests/equiv/memcpy4_loop.asm"
+    , variantPath := "tests/equiv/memcpy4_unrolled.asm", expectEquivalent := true
+    , note := "4-word copy: loop vs unrolled (output memory region)"
+    , spec := memcpy4, theorem_ := "Equiv.Examples.memcpy4_equiv : memcpy4.Holds"
+    , proof := memcpy4_equiv }
+  , { name := "memcpy4_offbyone", basePath := "tests/equiv/memcpy4_loop.asm"
+    , variantPath := "tests/equiv/memcpy4_offbyone.asm", expectEquivalent := false
+    , note := "4-word copy vs an off-by-one loop that copies 3 words (WRONG)"
+    , spec := memcpy4Bug, theorem_ := "Equiv.Examples.memcpy4_offbyone_refuted : memcpy4Bug.Refuted"
+    , proof := memcpy4_offbyone_refuted }
+  , { name := "load_misaligned", basePath := "tests/equiv/load_aligned.asm"
+    , variantPath := "tests/equiv/load_misaligned.asm", expectEquivalent := false
+    , note := "aligned load vs misaligned load (Address Error outcome)"
+    , spec := loadAlign, theorem_ := "Equiv.Examples.load_misaligned_refuted : loadAlign.Refuted"
+    , proof := load_misaligned_refuted }
   , { name := "sub_twos_complement", basePath := "tests/equiv/sub_base.asm"
     , variantPath := "tests/equiv/sub_twos_complement.asm", expectEquivalent := true
     , note := "a0-a1 via subu vs nor+addiu+addu (two's-complement negate-and-add)"

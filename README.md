@@ -61,10 +61,12 @@ Earlier releases (R5, R3, R2, R1) are planned as profiles of this model.
 
 `Semantics/Equiv/` checks two MIPS programs against each other on the model. A pair is an `EquivSpec`:
 two programs (assembly text, assembled by the project assembler), the input registers with their
-admissible values (`any`, `signed lo hi`, `unsigned lo hi`, `nonzero`), and the output registers.
-`spec.Holds` says: for every admissible input, from any states with the two programs loaded and holding
-that input, both runs end (at the program's last instruction, or at the first exception) with the
-same outcome (equal output registers, or the same `ExcCode`). `spec.Refuted` gives an input where the
+admissible values (`any`, `signed lo hi`, `unsigned lo hi`, `nonzero`), the output registers, and
+optionally input memory regions (words at fixed addresses, typed like registers) and output memory
+regions (bytes compared at the end). `spec.Holds` says: for every admissible input, from any states
+with the two programs loaded and holding that input, both runs end (at the program's last
+instruction, or at the first exception) with the same outcome (equal output registers and output
+bytes, or the same `ExcCode`, e.g. Address Error). `spec.Refuted` gives an input where the
 outcomes differ. One soundness theorem (`Ends.sound`) connects the symbolic executor to `step`.
 
 ```lean
@@ -79,7 +81,8 @@ theorem mul_const5_equiv : mulConst5.Holds := by equiv_prove
 
 `Semantics/Equiv/Examples.lean` proves the correct `tests/equiv` pairs for all inputs (including
 branch vs branchless `abs`, `max` and `sign`, and a multiplication loop) and refutes the two
-deliberately wrong ones with a concrete input; `EquivHarness` tests the same pairs. Tactics:
+deliberately wrong ones with a concrete input, and the memory pairs (array sum, 4-word copy, an
+off-by-one copy and a misaligned load, both refuted); `EquivHarness` tests the same pairs. Tactics:
 `equiv_prove` (straight-line code and forward branches), `equiv_refute [(reg, value)]`,
 `equiv_prove_enum r lo hi` (an input with a small declared range), `equiv_prove_loop` (a loop, with a
 user-supplied invariant and measure). Their last phase, `equiv_arith`, turns signed comparisons and
@@ -90,6 +93,7 @@ sign masks into `toNat` facts for `bv_omega`; a goal that is still open is shown
 ```sh
 lake exe EquivCheck A.asm B.asm --in a0:i32 --in a1:u32[0,100] --out t9
 lake exe EquivCheck A.asm B.asm --in a0:i32 --out t9 --prove --json report.json
+lake exe EquivCheck A.asm B.asm --mem-in 0x10010000:4 --mem-out 0x10010020:16 --prove
 ```
 
 The report keeps its levels apart: Tested (edge values), Statistical (random inputs, seed), Rule coverage

@@ -689,4 +689,272 @@ branch condition, and the arithmetic phase (`equiv_arith`) turns the sign mask a
 into `toNat` facts for `bv_omega`. -/
 theorem sign_equiv : signPair.Holds := by equiv_prove
 
+/-! ## Memory: input and output regions, loads and stores, Address Error -/
+
+/-- `tests/equiv/sum4_loop.asm`, verbatim. -/
+def sumLoop : Source := asm! r#"# sum4_loop.asm — $t9 = the sum (mod 2^32) of the 4 words at 0x10010000, with a loop.
+# Input: the array (an input memory region). Output: $t9. Equivalent to sum4_unrolled.asm.
+.text
+main:
+    lui   $t0, 0x1001            # t0 = 0x10010000, the array
+    addiu $t1, $zero, 4          # t1 = 4 words left
+    addu  $t9, $zero, $zero      # t9 = 0
+loop:
+    beq   $t1, $zero, done
+    sll   $zero, $zero, 0
+    lw    $t2, 0($t0)
+    addu  $t9, $t9, $t2
+    addiu $t0, $t0, 4
+    addiu $t1, $t1, -1
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/sum4_unrolled.asm`, verbatim. -/
+def sumUnrolled : Source := asm! r#"# sum4_unrolled.asm — $t9 = the sum (mod 2^32) of the 4 words at 0x10010000, unrolled.
+.text
+main:
+    lui   $t0, 0x1001
+    lw    $t2, 0($t0)
+    lw    $t3, 4($t0)
+    lw    $t4, 8($t0)
+    lw    $t5, 12($t0)
+    addu  $t9, $t2, $t3
+    addu  $t9, $t9, $t4
+    addu  $t9, $t9, $t5
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/memcpy4_loop.asm`, verbatim. -/
+def memcpyLoop : Source := asm! r#"# memcpy4_loop.asm — copy the 4 words at 0x10010000 to 0x10010020, with a loop.
+# Input: both regions. Output: the destination region (16 bytes).
+.text
+main:
+    lui   $t0, 0x1001            # source
+    addiu $t1, $t0, 32           # destination
+    addiu $t3, $zero, 4          # words left
+loop:
+    beq   $t3, $zero, done
+    sll   $zero, $zero, 0
+    lw    $t2, 0($t0)
+    sw    $t2, 0($t1)
+    addiu $t0, $t0, 4
+    addiu $t1, $t1, 4
+    addiu $t3, $t3, -1
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/memcpy4_unrolled.asm`, verbatim. -/
+def memcpyUnrolled : Source := asm! r#"# memcpy4_unrolled.asm — copy the 4 words at 0x10010000 to 0x10010020, unrolled.
+# Equivalent to memcpy4_loop.asm.
+.text
+main:
+    lui   $t0, 0x1001
+    lw    $t2, 0($t0)
+    sw    $t2, 32($t0)
+    lw    $t2, 4($t0)
+    sw    $t2, 36($t0)
+    lw    $t2, 8($t0)
+    sw    $t2, 40($t0)
+    lw    $t2, 12($t0)
+    sw    $t2, 44($t0)
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/memcpy4_offbyone.asm`, verbatim. -/
+def memcpyOffByOne : Source := asm! r#"# memcpy4_offbyone.asm — the classic off-by-one: the loop copies only 3 of the 4 words (the counter
+# starts at n - 1). NOT equivalent to memcpy4_loop.asm: the last destination word is not written.
+.text
+main:
+    lui   $t0, 0x1001            # source
+    addiu $t1, $t0, 32           # destination
+    addiu $t3, $zero, 3          # words left: one too few
+loop:
+    beq   $t3, $zero, done
+    sll   $zero, $zero, 0
+    lw    $t2, 0($t0)
+    sw    $t2, 0($t1)
+    addiu $t0, $t0, 4
+    addiu $t1, $t1, 4
+    addiu $t3, $t3, -1
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/load_aligned.asm`, verbatim. -/
+def loadAligned : Source := asm! r#"# load_aligned.asm — $t9 = the word at 0x10010000.
+.text
+main:
+    lui   $t0, 0x1001
+    lw    $t9, 0($t0)
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/load_misaligned.asm`, verbatim. -/
+def loadMisaligned : Source := asm! r#"# load_misaligned.asm — the same load from 0x10010002, a misaligned word address. Release 6 lets
+# hardware support misalignment (MD00086 Vol II-A Rev 6.06, LW, p.235: "Release 6 allows hardware to
+# provide address misalignment support in lieu of requiring natural alignment"); the model's profile
+# raises Address Error (AdEL, ExcCode 4) instead. NOT equivalent to load_aligned.asm: one run exits,
+# the other takes an exception.
+.text
+main:
+    lui   $t0, 0x1001
+    lw    $t9, 2($t0)
+    li    $v0, 10
+    syscall
+"#
+
+/-- `sum4_loop.asm` vs `sum4_unrolled.asm`: the array (input memory) summed into `$t9`. -/
+def sum4 : EquivSpec where
+  progA := sumLoop
+  progB := sumUnrolled
+  inputs := []
+  outputs := [t9]
+  memIn := [{ base := 0x10010000, words := 4 }]
+
+/-- `memcpy4_loop.asm` vs `memcpy4_unrolled.asm`: the destination region is the output. -/
+def memcpy4 : EquivSpec where
+  progA := memcpyLoop
+  progB := memcpyUnrolled
+  inputs := []
+  outputs := []
+  -- the source array and the destination (an input too: its initial contents)
+  memIn := [{ base := 0x10010000, words := 4 }, { base := 0x10010020, words := 4 }]
+  memOut := [(0x10010020, 16)]
+
+/-- `memcpy4_loop.asm` vs `memcpy4_offbyone.asm`. -/
+def memcpy4Bug : EquivSpec where
+  progA := memcpyLoop
+  progB := memcpyOffByOne
+  inputs := []
+  outputs := []
+  -- the source array and the destination (an input too: its initial contents)
+  memIn := [{ base := 0x10010000, words := 4 }, { base := 0x10010020, words := 4 }]
+  memOut := [(0x10010020, 16)]
+
+/-- `load_aligned.asm` vs `load_misaligned.asm`. -/
+def loadAlign : EquivSpec where
+  progA := loadAligned
+  progB := loadMisaligned
+  inputs := []
+  outputs := [t9]
+  memIn := [{ base := 0x10010000, words := 2 }]
+
+/-- **The sum of a 4-word array, loop vs unrolled: equivalent for every array.**
+
+```
+sum4_loop.asm                   sum4_unrolled.asm
+main:                           main:
+    lui   $t0, 0x1001               lui   $t0, 0x1001
+    addiu $t1, $zero, 4             lw    $t2, 0($t0)
+    addu  $t9, $zero, $zero         lw    $t3, 4($t0)
+loop:                               lw    $t4, 8($t0)
+    beq   $t1, $zero, done          lw    $t5, 12($t0)
+    sll   $zero, $zero, 0           addu  $t9, $t2, $t3
+    lw    $t2, 0($t0)               addu  $t9, $t9, $t4
+    addu  $t9, $t9, $t2             addu  $t9, $t9, $t5
+    addiu $t0, $t0, 4               li    $v0, 10
+    addiu $t1, $t1, -1              syscall
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+```
+
+**Claim** (`EquivSpec.Holds`, unfolded): for every contents of the 4 words at `0x10010000` (input
+memory), from any two states with the programs loaded that hold those words (Kernel Mode, `ERL = 0`),
+both runs end with the same outcome: both exit with the same `$t9`. The loop has a constant trip
+count, so `equiv_prove` unrolls it; the loads read the input words through the abstract memory. -/
+theorem sum4_equiv : sum4.Holds := by equiv_prove
+
+/-- **A 4-word copy, loop vs unrolled: equivalent for every source and destination contents**, the
+output being the 16 destination bytes.
+
+```
+memcpy4_loop.asm                memcpy4_unrolled.asm
+main:                           main:
+    lui   $t0, 0x1001               lui   $t0, 0x1001
+    addiu $t1, $t0, 32              lw    $t2, 0($t0)
+    addiu $t3, $zero, 4             sw    $t2, 32($t0)
+loop:                               lw    $t2, 4($t0)
+    beq   $t3, $zero, done          sw    $t2, 36($t0)
+    sll   $zero, $zero, 0           lw    $t2, 8($t0)
+    lw    $t2, 0($t0)               sw    $t2, 40($t0)
+    sw    $t2, 0($t1)               lw    $t2, 12($t0)
+    addiu $t0, $t0, 4               sw    $t2, 44($t0)
+    addiu $t1, $t1, 4               li    $v0, 10
+    addiu $t3, $t3, -1              syscall
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+```
+
+**Claim** (`EquivSpec.Holds`, unfolded): for every contents of the source and destination words,
+from any two states with the programs loaded that hold them, both runs exit with the same 16 bytes at
+`0x10010020` (`observe` reads them with `readMemByte`). -/
+theorem memcpy4_equiv : memcpy4.Holds := by equiv_prove
+
+/-- **The off-by-one copy: NOT equivalent.**
+
+```
+memcpy4_loop.asm                memcpy4_offbyone.asm
+main:                           main:
+    lui   $t0, 0x1001               lui   $t0, 0x1001
+    addiu $t1, $t0, 32              addiu $t1, $t0, 32
+    addiu $t3, $zero, 4             addiu $t3, $zero, 3
+loop:                           loop:
+    beq   $t3, $zero, done          beq   $t3, $zero, done
+    sll   $zero, $zero, 0           sll   $zero, $zero, 0
+    lw    $t2, 0($t0)               lw    $t2, 0($t0)
+    sw    $t2, 0($t1)               sw    $t2, 0($t1)
+    addiu $t0, $t0, 4               addiu $t0, $t0, 4
+    addiu $t1, $t1, 4               addiu $t1, $t1, 4
+    addiu $t3, $t3, -1              addiu $t3, $t3, -1
+    beq   $zero, $zero, loop        beq   $zero, $zero, loop
+    sll   $zero, $zero, 0           sll   $zero, $zero, 0
+done:                           done:
+    li    $v0, 10                   li    $v0, 10
+    syscall                         syscall
+```
+
+**Claim** (`EquivSpec.Refuted`, unfolded): with the source words `1, 2, 3, 4` and the destination
+words `0, 0, 0, 0` (every register 0), both runs exit, and the destination differs: the correct loop
+leaves byte 12 = `4`, the off-by-one leaves it `0`. -/
+theorem memcpy4_offbyone_refuted : memcpy4Bug.Refuted := by
+  equiv_refute [] mem [(0x10010000, 1), (0x10010004, 2), (0x10010008, 3), (0x1001000c, 4),
+    (0x10010020, 0), (0x10010024, 0), (0x10010028, 0), (0x1001002c, 0)]
+
+/-- **Aligned vs misaligned load: NOT equivalent** — the outcome of the misaligned one is an
+exception (Address Error, AdEL = ExcCode 4), the aligned one exits.
+
+```
+load_aligned.asm         load_misaligned.asm
+main:                    main:
+    lui   $t0, 0x1001        lui   $t0, 0x1001
+    lw    $t9, 0($t0)        lw    $t9, 2($t0)
+    li    $v0, 10            li    $v0, 10
+    syscall                  syscall
+```
+
+**Claim** (`EquivSpec.Refuted`, unfolded): with the input words 0 (every register 0), program A exits
+and program B takes Address Error, so the outcomes differ. -/
+theorem load_misaligned_refuted : loadAlign.Refuted := by
+  equiv_refute [] mem [(0x10010000, 0), (0x10010004, 0)]
+
 end Equiv.Examples

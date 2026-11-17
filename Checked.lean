@@ -130,6 +130,7 @@ import Semantics.Tests.ManualTests
 import Semantics.Refine.ImplValid
 -- Program equivalence on `step` (Semantics/Equiv): the framework, its tactics, and the tests/equiv
 -- pairs proved for all inputs or refuted; `Check` is the engine of `lake exe EquivCheck`.
+import Semantics.Equiv.Mem
 import Semantics.Equiv.Basic
 import Semantics.Equiv.Spec
 import Semantics.Equiv.Loader

@@ -2,6 +2,7 @@ import Lean.Elab.Tactic
 import Semantics.Equiv.Loader
 import Semantics.Equiv.Loop
 import Semantics.Equiv.ArithNorm
+import Semantics.Specs.SelfModifying
 
 /-!
 # Equiv.Tactic — symbolic execution by evaluation
@@ -26,9 +27,11 @@ The tactics prove `EquivSpec.Holds` / `EquivSpec.Refuted` through `holds_of_ends
 Every step is checked by the kernel: `decide` and the `whnf` replacements are definitional unfolding
 of `astep`, whose soundness is `Ends.sound`.
 
-Limits: the executor knows the instructions of `simpleOp`/`branchOp` (no loads/stores, no FPU, no
-compact branches, no `jal`/`jr`); `equiv_prove_loop` handles one loop, in program A (B is run after A
-by plain symbolic execution); no invariant inference.
+Limits: the executor knows the instructions of `simpleOp`/`memOp`/`branchOp` (no FPU, no compact
+branches, no `jal`/`jr`, no LL/SC); memory addresses must be concrete when a load or store executes
+(a pointer held in an input register is not handled); `equiv_prove_loop` handles one loop, in program
+A, with an invariant on registers only (B is run after A by plain symbolic execution); no invariant
+inference.
 -/
 
 namespace Equiv
@@ -54,7 +57,16 @@ def deepHead : Nat → Expr → MetaM Expr
       let mut changed := false
       let mut discrs := #[]
       for d in app.discrs do
-        let d' ← deepHead n d
+        let d0 ← deepHead n d
+        -- a constructor application: also reduce its arguments (nested patterns)
+        let d' ← do
+          let f := d0.getAppFn
+          if let .const cn _ := f then
+            if (← getEnv).isConstructor cn then
+              let args ← d0.getAppArgs.mapM (deepHead n)
+              pure (mkAppN f args)
+            else pure d0
+          else pure d0
         if d' != d then changed := true
         discrs := discrs.push d'
       if !changed then return e1
@@ -122,28 +134,46 @@ elab "equiv_split" : tactic => withMainContext do
     | (by_cases h_split : $stx <;> simp only [h_split, ↓reduceIte, not_false_eq_true] <;>
        try equiv_regs_simp at h_split)))
 
+/-- Fail unless the goal is syntactically an `Ends` (resp. `Seg`) proposition (so that `refine` does
+not try to unfold a stuck goal while unifying). -/
+elab "equiv_is_ends" : tactic => do
+  let t ← getMainTarget
+  unless t.isAppOf ``Equiv.Ends do throwError "not an Ends goal"
+elab "equiv_is_seg" : tactic => do
+  let t ← getMainTarget
+  unless t.isAppOf ``Equiv.Seg do throwError "not a Seg goal"
+
 /-- One step of the symbolic execution (see `equiv_run`). -/
 macro "equiv_step" : tactic => `(tactic|
   (first
-    | (refine Equiv.Ends.exit ?pc ?_
+    | (equiv_is_ends
+       refine Equiv.Ends.exit ?pc ?_
        case pc => (dsimp only; decide)
        try equiv_whnf
        try dsimp only)
-    | (refine Equiv.Ends.step ?pc ?_
+    | (equiv_is_ends
+       refine Equiv.Ends.step ?pc ?_
        case pc => (dsimp only; decide)
        equiv_whnf
        try dsimp only)
-    | (refine Equiv.Seg.exit ?pc ?_
+    | (equiv_is_seg
+       refine Equiv.Seg.exit ?pc ?_
        case pc => (dsimp only; decide)
        try equiv_whnf
        try dsimp only)
-    | (refine Equiv.Seg.cut ?ne ?pc ?pb ?_
+    | (equiv_is_seg
+       refine Equiv.Seg.cut ?ne ?pc ?pb ?_
        case ne => (dsimp only; decide)
        case pc => (dsimp only; decide)
        case pb => rfl
        try dsimp only)
-    | (refine Equiv.Seg.step ?pc ?_
+    | (equiv_is_seg
+       refine Equiv.Seg.step ?pc ?_
        case pc => (dsimp only; decide)
+       equiv_whnf
+       try dsimp only)
+    | (simp only [Equiv.memOp]
+       try equiv_regs_simp
        equiv_whnf
        try dsimp only)
     | (equiv_split <;> (try equiv_whnf) <;> (try dsimp only))))
@@ -179,7 +209,14 @@ immediates. -/
 macro "equiv_simp" : tactic => `(tactic|
   simp_all only [Equiv.AEnd.observe, List.map_cons, List.map_nil, Outcome.exit.injEq,
     Outcome.exception.injEq, List.cons.injEq, and_true, true_and, reduceCtorEq, Equiv.InputType.admits,
-    decide_eq_true_eq, BitVec.or_zero, BitVec.zero_or, ← BitVec.neg_eq_not_add, ite_eq_right_iff, ite_eq_left_iff,
+    decide_eq_true_eq, Bool.true_or, Bool.or_true, Bool.false_or, Bool.or_false, Nat.reduceMul, Nat.reduceLT,
+    decide_true, decide_false, Option.some.injEq, Equiv.aReadByte, Equiv.aReadHalf, Equiv.aReadWord, Equiv.aBytePA,
+    Equiv.aHalfPA, Equiv.aWordPA, Equiv.aTrans, Equiv.aPut, Equiv.aWriteByte, Equiv.aWriteHalf,
+    Equiv.aWriteWord, _root_.fixedMappingPA, _root_.isUseg, _root_.profile, join4_byteOfValue,
+    Option.map_some, Option.map_none, Equiv.regionBytes, Equiv.memOf, BitVec.ofNat_eq_ofNat,
+    List.flatMap_nil, List.flatMap_cons, List.range_succ, List.range_zero, List.map_append,
+    List.nil_append, List.append_nil, List.cons_append, List.map_cons, List.map_nil,
+    BitVec.or_zero, BitVec.zero_or, ← BitVec.neg_eq_not_add, ite_eq_right_iff, ite_eq_left_iff,
     imp_false, Equiv.wr, Equiv.zeroR, Equiv.EquivSpec.withInputs, _root_.regIdx, BitVec.toNat_ofNat,
     Nat.reducePow, Nat.reduceMod, Fin.reduceOfNat, Fin.reduceEq, Fin.isValue, ↓reduceIte,
     Fin.ofNat_zero, ne_eq, not_true_eq_false, not_false_eq_true, and_true, and_false, true_and,
@@ -218,15 +255,38 @@ macro "equiv_int" : tactic => `(tactic| (
   have := BitVec.toInt_lt (x := (0 : BitVec 32))
   omega))
 
+/-- Evaluate the closed address arithmetic of the input-memory facts (`MemOK`): each becomes
+`M pa = byte`, a rewrite rule for the symbolic runs. -/
+macro "equiv_mem_simp" loc:(Lean.Parser.Tactic.location)? : tactic => `(tactic|
+  simp only [Equiv.aReadByte, Equiv.aBytePA, Equiv.aTrans, _root_.fixedMappingPA, _root_.isUseg,
+    _root_.profile, Option.map_some, Option.map_none, Option.some.injEq, Bool.true_or, Bool.or_true,
+    Bool.false_or, Bool.or_false, ↓reduceIte, Nat.reduceMul, Nat.reduceAdd, Nat.reduceLT,
+    BitVec.reduceAdd, BitVec.reduceToNat, BitVec.reduceAnd, BitVec.reduceOfNat, decide_true,
+    decide_false, Bool.false_eq_true, BitVec.ofNat_eq_ofNat, BitVec.add_zero] $(loc)?)
+
+/-- Introduce the input (`x`, `xm`), the other registers, the memories, modes and `ERL` bits, and
+the facts about them (`Admissible`, `MemOK`): when memory is declared, Kernel Mode with `ERL = 0` is
+substituted and the input words' bytes become rewrite rules. -/
+macro "equiv_intro" : tactic => `(tactic| (
+  intro x xm hx RA RB MA MB kA eA kB eB hmA hmB
+  simp only [Equiv.EquivSpec.Admissible, Equiv.EquivSpec.MemOK, Equiv.EquivSpec.usesMemory,
+    Equiv.EquivSpec.memWords, List.forall_mem_cons, List.not_mem_nil, List.isEmpty,
+    List.flatMap_cons, List.flatMap_nil, List.range_succ, List.range_zero, List.map_cons,
+    List.map_nil, List.nil_append, List.cons_append, List.append_nil, List.map_append,
+    false_implies, implies_true, and_true, true_and, Bool.not_true, Bool.not_false, Bool.or_false,
+    Bool.false_or, Bool.or_true, Bool.true_or, Bool.false_eq_true, forall_const,
+    Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx hmA hmB ⊢
+  try (obtain ⟨⟨hkA, heA⟩, hmA⟩ := hmA; subst hkA heA)
+  try (obtain ⟨⟨hkB, heB⟩, hmB⟩ := hmB; subst hkB heB)
+  try equiv_mem_simp at hmA hmB))
+
 /-- **Prove `spec.Holds`**: unfold the spec, reduce to the abstract runs (`holds_of_ends`), run both
 programs symbolically, and close the outcome equations with `simp`/`bv_omega`. Goals that remain are
 facts about the input values `x r`. -/
 macro "equiv_prove" : tactic => `(tactic| (
   equiv_unfold_spec
   apply Equiv.EquivSpec.holds_of_ends _ (by decide) (by decide)
-  intro x hx RA RB
-  simp only [Equiv.EquivSpec.Admissible, List.forall_mem_cons, List.not_mem_nil,
-    false_implies, implies_true, and_true, Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx ⊢
+  equiv_intro
   equiv_run
   all_goals (try equiv_simp)
   all_goals (try bv_omega)
@@ -236,14 +296,25 @@ macro "equiv_prove" : tactic => `(tactic| (
 /-- **Prove `spec.Refuted` from a concrete input** `l` (a list of (register, value) pairs; every
 other register 0): reduce to the abstract runs from those register values (`refuted_of_ends`), run
 both programs (everything is concrete, so the run is evaluation), and show the outcomes differ. -/
-macro "equiv_refute " l:term : tactic => `(tactic| (
-  equiv_unfold_spec
-  apply Equiv.EquivSpec.refuted_of_ends _ (by decide) (by decide) (by decide) (by decide)
-    (Equiv.inputOf $l) (by decide) (by decide)
-  simp only [Equiv.EquivSpec.AbsDiffer, Equiv.EquivSpec.start]
-  equiv_run
-  all_goals equiv_simp
-  all_goals decide))
+syntax "equiv_refute " term (" mem " term)? : tactic
+
+macro_rules
+  | `(tactic| equiv_refute $l) => `(tactic| equiv_refute $l mem [])
+  | `(tactic| equiv_refute $l mem $m) => `(tactic| (
+    equiv_unfold_spec
+    apply Equiv.EquivSpec.refuted_of_ends _ (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (Equiv.inputOf $l) (Equiv.memOf $m) (by decide) (by decide)
+    intro MA MB hmA hmB
+    simp only [Equiv.EquivSpec.MemOK, Equiv.EquivSpec.usesMemory, Equiv.EquivSpec.memWords,
+      List.forall_mem_cons, List.not_mem_nil, List.isEmpty, List.flatMap_cons, List.flatMap_nil,
+      List.range_succ, List.range_zero, List.map_cons, List.map_nil, List.nil_append,
+      List.cons_append, List.append_nil, List.map_append, false_implies, implies_true, and_true,
+      true_and, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or, Bool.or_true,
+      Bool.true_or, forall_const, Equiv.EquivSpec.AbsDiffer, Equiv.EquivSpec.start] at hmA hmB ⊢
+    try equiv_mem_simp at hmA hmB
+    equiv_run
+    all_goals equiv_simp
+    all_goals decide))
 
 /-- **Prove `spec.Holds` when program A has a loop** (tier 3): `head` is the address of A's loop head,
 `inv x R` the invariant on A's register values `R` at the head for the input `x`, `measure x R` a
@@ -259,17 +330,22 @@ macro_rules
   | `(tactic| equiv_prove_loop (head := $h) (inv := $J) (measure := $m)) => `(tactic| (
     equiv_unfold_spec
     apply Equiv.EquivSpec.holds_of_ends _ (by decide) (by decide)
-    intro x hx RA RB
-    simp only [Equiv.EquivSpec.Admissible, List.forall_mem_cons, List.not_mem_nil,
-      false_implies, implies_true, and_true, Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx ⊢
+    intro x xm hx RA RB MA MB kA eA kB eB hmA hmB
+    simp only [Equiv.EquivSpec.Admissible, Equiv.EquivSpec.MemOK, Equiv.EquivSpec.usesMemory,
+      Equiv.EquivSpec.memWords, List.forall_mem_cons, List.not_mem_nil, List.isEmpty,
+      List.flatMap_cons, List.flatMap_nil, List.range_succ, List.range_zero, List.map_cons,
+      List.map_nil, List.nil_append, List.cons_append, List.append_nil, List.map_append,
+      false_implies, implies_true, and_true, true_and, Bool.not_true, Bool.not_false, Bool.or_false,
+      Bool.false_or, Bool.or_true, Bool.true_or, Bool.false_eq_true, forall_const,
+      Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx hmA hmB ⊢
+    try (obtain ⟨⟨hkA, heA⟩, hmA⟩ := hmA; subst hkA heA)
+    try (obtain ⟨⟨hkB, heB⟩, hmB⟩ := hmB; subst hkB heB)
     refine Equiv.Ends.ofSeg (cut := $h)
       (Q := fun a => a.regs 0 = 0#32 ∧ $J x a.regs) ?loop ?entry
     case' loop =>
-      rintro ⟨pc, pb, R⟩ hpc hpb ⟨h0, hJ⟩
-      simp only at hpc hpb h0 hJ
-      subst hpc hpb
-      refine Equiv.Ends.loop $h ($J x) ($m x) (by decide) ?_ R h0 hJ
-      intro R hJ
+      rintro a hpc hpb ⟨h0, hJ⟩
+      refine Equiv.Ends.loop $h ($J x) ($m x) (by decide) ?_ a hpc hpb h0 hJ
+      intro R M km erl hJ
       equiv_whnf
       equiv_run
     case' entry => equiv_run
@@ -291,9 +367,7 @@ macro_rules
       and_true, Nat.reduceAdd, Nat.reduceSub]
     and_intros
     all_goals (
-      intro x hx RA RB
-      simp only [Equiv.EquivSpec.Admissible, List.forall_mem_cons, List.not_mem_nil,
-        false_implies, implies_true, and_true, Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx ⊢
+      equiv_intro
       equiv_run)
     all_goals (try equiv_simp)
     all_goals (try bv_omega)

@@ -16,17 +16,20 @@ the spec (`Refuted`), using those loaded states as the witnesses.
 
 namespace Equiv
 
-/-- The program image as a loader `Program`: word `k` at `addr k`. -/
-def Code.image (c : Code) : Program :=
-  Std.HashMap.ofList ((List.range c.words.length).map fun k => (c.addr k, c.words.getD k 0#32))
+/-- The program's (address, word) pairs. -/
+def Code.pairs (c : Code) : List (W32 × W32) :=
+  (List.range c.words.length).map fun k => (c.addr k, c.words.getD k 0#32)
 
-/-- The hosted loader can place `c`: it starts at `textBase`, every address is word-aligned, and
-distinct words have distinct addresses and distinct physical (`loadAddr`) addresses. -/
-def Code.loadable (c : Code) : Bool :=
-  c.base == textBase &&
-  (List.range c.words.length).all (fun k => (c.addr k).toNat % 4 == 0) &&
-  (List.range c.words.length).all fun k => (List.range c.words.length).all fun k' =>
-    k == k' || (c.addr k != c.addr k' && loadAddr (c.addr k) != loadAddr (c.addr k'))
+/-- A loader image from (address, word) pairs. -/
+def imageOf (l : List (W32 × W32)) : Program := Std.HashMap.ofList l
+
+/-- The hosted loader can place words at these addresses: word-aligned, pairwise distinct, and
+distinct physical (`loadAddr`) addresses. Checked by `decide`. -/
+def loadableAddrs (l : List W32) : Bool :=
+  l.all (fun a => a.toNat % 4 == 0) && decide l.Nodup && decide (l.map loadAddr).Nodup
+
+/-- The program alone can be placed. -/
+def Code.loadable (c : Code) : Bool := c.base == textBase && loadableAddrs (c.pairs.map Prod.fst)
 
 /-- Set every register but `$zero` to `x`. -/
 def setRegs (s : State) (x : Reg → W32) : State :=
@@ -69,115 +72,212 @@ private theorem foldl_writeReg_regs (l : List Reg) (x : Reg → W32) (s : State)
         · simp [hj, hl]
         · simp [hj, hl, hji]
 
-theorem Code.image_get {c : Code} (hl : c.loadable = true) {k : Nat} (hk : k < c.words.length) :
-    c.image.get? (c.addr k) = some c.words[k] := by
-  simp only [Code.loadable, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq,
-    Bool.or_eq_true, bne_iff_ne, ne_eq] at hl
-  unfold Code.image
+theorem imageOf_get {l : List (W32 × W32)} (hnd : (l.map Prod.fst).Nodup) {a w : W32}
+    (hmem : (a, w) ∈ l) : (imageOf l).get? a = some w := by
+  unfold imageOf
   rw [Std.HashMap.get?_eq_getElem?]
-  refine Std.HashMap.getElem?_ofList_of_mem (k := c.addr k) (beq_self_eq_true _) ?_ ?_
-  · rw [List.pairwise_map]
-    refine List.Pairwise.imp_of_mem ?_ List.pairwise_lt_range
-    intro a b ha hb hab
-    rw [List.mem_range] at ha hb
-    have := hl.2 a ha b hb
-    rcases this with h | h
-    · omega
-    · simpa using h.1
-  · rw [List.mem_map]
-    exact ⟨k, List.mem_range.2 hk, by simp [List.getD_eq_getElem?_getD, hk]⟩
+  refine Std.HashMap.getElem?_ofList_of_mem (k := a) (beq_self_eq_true _) ?_ hmem
+  rw [List.Nodup, List.pairwise_map] at hnd
+  exact hnd.imp fun h => by simpa using h
 
-theorem Code.image_key {c : Code} {b v : W32} (h : c.image.get? b = some v) :
-    ∃ k, k < c.words.length ∧ b = c.addr k := by
-  unfold Code.image at h
+theorem imageOf_key {l : List (W32 × W32)} {b v : W32} (h : (imageOf l).get? b = some v) :
+    b ∈ l.map Prod.fst := by
+  unfold imageOf at h
   rw [Std.HashMap.get?_eq_getElem?] at h
-  by_cases hc : ((List.map Prod.fst ((List.range c.words.length).map fun k =>
-      (c.addr k, c.words.getD k 0#32)))).contains b = true
-  · simp only [List.map_map, List.contains_iff_mem, List.mem_map, List.mem_range,
-      Function.comp_apply] at hc
-    obtain ⟨k, hk, he⟩ := hc
-    exact ⟨k, hk, he.symm⟩
+  by_cases hc : (l.map Prod.fst).contains b = true
+  · simpa using hc
   · rw [Std.HashMap.getElem?_ofList_of_contains_eq_false (by simpa using hc)] at h
     cases h
 
-/-- **Loaded states exist**, for every value of the registers: the hosted loader's state with the
-registers set. -/
-theorem Loaded.exists {c : Code} (hl : c.loadable = true) (x : Reg → W32) :
-    Loaded c (setRegs (load c.image) x) ∧ ∀ j, j ≠ 0 → readReg (setRegs (load c.image) x) j = x j := by
-  have hl' := hl
-  simp only [Code.loadable, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq,
-    Bool.or_eq_true, bne_iff_ne, ne_eq] at hl'
-  obtain ⟨⟨hbase, halign⟩, hdist⟩ := hl'
-  obtain ⟨hm, hst, hsb, hpc, hpb⟩ := foldl_writeReg_fields (List.finRange 32) x (load c.image)
-  have hsize : (load c.image).regs.size = 32 := by
+theorem inj_of_nodup_map {α β : Type} {f : α → β} :
+    ∀ {l : List α}, (l.map f).Nodup → ∀ {a b : α}, a ∈ l → b ∈ l → f a = f b → a = b
+  | [], _, _, _, ha, _, _ => absurd ha List.not_mem_nil
+  | x :: l, h, a, b, ha, hb, hf => by
+    rw [List.map_cons, List.nodup_cons] at h
+    rcases List.mem_cons.1 ha with rfl | ha' <;> rcases List.mem_cons.1 hb with rfl | hb'
+    · rfl
+    · exact absurd (hf ▸ List.mem_map_of_mem hb') h.1
+    · exact absurd (hf.symm ▸ List.mem_map_of_mem ha') h.1
+    · exact inj_of_nodup_map h.2 ha' hb' hf
+
+private theorem ofNat_0' (p : W32) : p + BitVec.ofNat 32 0 = p := by simp
+
+/-- `loadAddr` of an aligned address plus `k < 4` is `loadAddr` of the address plus `k` (an aligned
+word does not cross a segment). -/
+theorem loadAddr_add_small (va : W32) (k : Nat) (hal : va.toNat % 4 = 0) (hk : k < 4) :
+    loadAddr (va + BitVec.ofNat 32 k) = loadAddr va + BitVec.ofNat 32 k := by
+  apply BitVec.eq_of_toNat_eq
+  have hlt := va.isLt
+  have hsum : (va + BitVec.ofNat 32 k).toNat = va.toNat + k := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat]
+    have : k % 2 ^ 32 = k := Nat.mod_eq_of_lt (by omega)
+    rw [this]; apply Nat.mod_eq_of_lt; omega
+  have hk' : k % 2 ^ 32 = k := Nat.mod_eq_of_lt (by omega)
+  rw [loadAddr_toNat, hsum, BitVec.toNat_add, loadAddr_toNat, BitVec.toNat_ofNat, hk']
+  split <;> split <;> (try split) <;> (try split) <;> omega
+
+/-- **Loaded states exist**, for every value of the registers and every set of data words at
+loadable addresses: the hosted loader's state with the program and the data words loaded and the
+registers set. It is in Kernel Mode with `ERL = 0`, and each data word's bytes are at its address. -/
+theorem Loaded.exists {c : Code} (data : List (W32 × W32)) (hbase : c.base = textBase)
+    (hl : loadableAddrs (c.pairs.map Prod.fst ++ data.map Prod.fst) = true) (x : Reg → W32) :
+    let s := setRegs (load (imageOf (c.pairs ++ data))) x
+    Loaded c s ∧ (∀ j, j ≠ 0 → readReg s j = x j) ∧ kernelMode s = true ∧ erlSet s = false ∧
+      ∀ p ∈ data, ∀ k ∈ [0, 1, 2, 3],
+        readMemByte s (p.1 + BitVec.ofNat 32 k) = some (byteOfValue profile.bigEndianMem 4 p.2 k) := by
+  intro s
+  simp only [loadableAddrs, Bool.and_eq_true, List.all_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at hl
+  obtain ⟨⟨halign, hnd⟩, hndl⟩ := hl
+  have hmapfst : (c.pairs ++ data).map Prod.fst = c.pairs.map Prod.fst ++ data.map Prod.fst := by
+    simp
+  have hnd' : ((c.pairs ++ data).map Prod.fst).Nodup := by rw [hmapfst]; exact hnd
+  -- facts about the image
+  have hal : ∀ b v, (imageOf (c.pairs ++ data)).get? b = some v → b.toNat % 4 = 0 := by
+    intro b v hb
+    have := imageOf_key hb; rw [hmapfst] at this
+    exact halign b this
+  have hdisj : ∀ b v, (imageOf (c.pairs ++ data)).get? b = some v → ∀ a ∈ (c.pairs ++ data).map Prod.fst,
+      b ≠ a → loadAddr b ≠ loadAddr a := by
+    intro b v hb a ha hne heq
+    have hbm := imageOf_key hb
+    rw [hmapfst] at hbm ha
+    exact hne (inj_of_nodup_map hndl hbm ha heq)
+  obtain ⟨hm, hst, hsb, hpc, hpb⟩ := foldl_writeReg_fields (List.finRange 32) x
+    (load (imageOf (c.pairs ++ data)))
+  have hsize : (load (imageOf (c.pairs ++ data))).regs.size = 32 := by
     show hostedStart.regs.size = 32; decide
-  obtain ⟨hsz, hrd⟩ := foldl_writeReg_regs (List.finRange 32) x (load c.image) hsize
-  have hst0 : (load c.image).cp0Status = statusCu1Mask := rfl
-  refine ⟨⟨⟨fun k hk => ?_, ?_, ?_, hsz, ?_, ?_⟩, ?_, ?_⟩, fun j hj => ?_⟩
-  · unfold setRegs
+  obtain ⟨hsz, hrd⟩ := foldl_writeReg_regs (List.finRange 32) x _ hsize
+  have hst0 : (load (imageOf (c.pairs ++ data))).cp0Status = statusCu1Mask := rfl
+  have hkm : kernelMode s = true := by
+    unfold kernelMode; show _ = true; simp only [s, setRegs]; rw [hst, hst0]; decide
+  have herl : erlSet s = false := by
+    unfold erlSet; simp only [s, setRegs]; rw [hst, hst0]; decide
+  -- the bytes of an image word
+  have hbytes : ∀ a w, (a, w) ∈ c.pairs ++ data → ∀ k ∈ [0, 1, 2, 3],
+      readMemByte s (a + BitVec.ofNat 32 k) = some (byteOfValue profile.bigEndianMem 4 w k) := by
+    intro a w hmem k hk
+    have hk4 : k < 4 := by simp at hk; omega
+    have ha : a ∈ (c.pairs ++ data).map Prod.fst := List.mem_map.2 ⟨_, hmem, rfl⟩
+    have hala : a.toNat % 4 = 0 := by rw [hmapfst] at ha; exact halign a ha
+    have hw := imageOf_get hnd' hmem
+    have hpal : (loadAddr a).toNat % 4 = 0 := by rw [loadAddr_mod4]; exact hala
+    let p := imageOf (c.pairs ++ data)
+    have hmemL : (a, w) ∈ p.toList := by
+      rw [Std.HashMap.mem_toList_iff_getElem?_eq_some]; simpa using hw
+    have hlL : ∀ y ∈ p.toList, y.1 ≠ a → (loadAddr y.1).toNat % 4 = 0 ∧ loadAddr y.1 ≠ loadAddr a := by
+      intro y hy hne
+      have hy' : p.get? y.1 = some y.2 := by
+        have := (Std.HashMap.mem_toList_iff_getElem?_eq_some (m := p) (k := y.1) (v := y.2)).mp hy
+        simpa using this
+      exact ⟨by rw [loadAddr_mod4]; exact hal _ _ hy', hdisj _ _ hy' a ha hne⟩
+    have key := foldl_loadWord_mem p.toList hostedStart.physMem a w hmemL
+      Std.HashMap.distinct_keys_toList hpal hlL k hk4
+    have hs0 := get?_loadWord_bytes (∅ : Std.HashMap W32 UInt8) (loadAddr a) w
+    have htr : translate s (a + BitVec.ofNat 32 k) = some (loadAddr (a + BitVec.ofNat 32 k)) := by
+      unfold _root_.translate accessAllowed
+      rw [hkm]; simp only [Bool.true_or, ↓reduceIte]; rw [herl]; rfl
+    unfold readMemByte
+    rw [htr, loadAddr_add_small a k hala hk4]
+    simp only [s, setRegs]; rw [hm]
+    unfold load loadImage
+    simp only [Std.HashMap.fold_eq_foldl_toList]
+    rw [key]
+    simp at hk
+    rcases hk with h | h | h | h <;> subst h
+    · rw [ofNat_0', hs0.1]; rfl
+    · rw [show BitVec.ofNat 32 1 = (1#32 : W32) from rfl, hs0.2.1]; rfl
+    · rw [show BitVec.ofNat 32 2 = (2#32 : W32) from rfl, hs0.2.2.1]; rfl
+    · rw [show BitVec.ofNat 32 3 = (3#32 : W32) from rfl, hs0.2.2.2]; rfl
+  refine ⟨⟨⟨fun k hk => ?_, ?_, ?_, hsz, ?_, ?_⟩, ?_, ?_⟩, fun j hj => ?_, hkm, herl,
+    fun p hp => hbytes p.1 p.2 (List.mem_append_right _ hp)⟩
+  · simp only [s, setRegs]
     rw [readMemWord_congr hm hst]
-    refine load_readMemWord _ _ _ (Code.image_get hl hk) ?_ ?_
-    · intro b v hb
-      obtain ⟨k', hk', rfl⟩ := Code.image_key hb
-      exact halign k' hk'
+    refine load_readMemWord _ _ _ (imageOf_get hnd' (List.mem_append_left _ ?_)) hal ?_
+    · exact List.mem_map.2 ⟨k, List.mem_range.2 hk, by simp [List.getD_eq_getElem?_getD, hk]⟩
     · intro b v hb hne
-      obtain ⟨k', hk', rfl⟩ := Code.image_key hb
-      rcases hdist k' hk' k hk with h | h
-      · subst h; exact absurd rfl hne
-      · exact h.2
-  · unfold setRegs; rw [hsb]; rfl
-  · unfold setRegs interruptsEnabled; rw [hst, hst0]; decide
-  · unfold setRegs; rw [hrd 0]
+      have hcm : c.addr k ∈ c.pairs.map Prod.fst :=
+        List.mem_map.2 ⟨_, List.mem_map.2 ⟨k, List.mem_range.2 hk, rfl⟩, rfl⟩
+      have hcm' : c.addr k ∈ (c.pairs ++ data).map Prod.fst := by
+        rw [hmapfst]; exact List.mem_append_left _ hcm
+      exact hdisj b v hb _ hcm' hne
+  · simp only [s, setRegs]; rw [hsb]; rfl
+  · simp only [s, setRegs]; unfold interruptsEnabled; rw [hst, hst0]; decide
+  · simp only [s, setRegs]; rw [hrd 0]
     simp only [ne_eq, not_true_eq_false, false_and, ↓reduceIte]
     show readReg hostedStart 0 = 0#32
     decide
-  · unfold setRegs; rw [hst, hst0]; decide
-  · unfold setRegs; rw [hpc, hbase]; rfl
-  · unfold setRegs; rw [hpb]; rfl
-  · unfold setRegs; rw [hrd j]; simp [hj, List.mem_finRange]
+  · simp only [s, setRegs]; rw [hst, hst0]; decide
+  · simp only [s, setRegs]; rw [hpc, hbase]; rfl
+  · simp only [s, setRegs]; rw [hpb]; rfl
+  · simp only [s, setRegs]; rw [hrd j]; simp [hj, List.mem_finRange]
 
 namespace EquivSpec
 
 /-- The obligation of `refuted_of_ends`: the abstract runs end with different outcomes. -/
-def AbsDiffer (spec : EquivSpec) (x RA RB : Reg → W32) : Prop :=
-  Ends spec.progA.code (fun eA => Ends spec.progB.code
-      (fun eB => eA.observe spec.outputs ≠ eB.observe spec.outputs)
-      (start spec.progB.code spec.inputs x RB))
-    (start spec.progA.code spec.inputs x RA)
+def AbsDiffer (spec : EquivSpec) (x RA RB : Reg → W32) (MA MB : W32 → UInt8) (kA eA kB eB : Bool) :
+    Prop :=
+  Ends spec.progA.code (fun eA' => Ends spec.progB.code
+      (fun eB' => eA'.observe spec.outputs spec.memOut ≠ eB'.observe spec.outputs spec.memOut)
+      (start spec.progB.code spec.inputs x RB MB kB eB))
+    (start spec.progA.code spec.inputs x RA MA kA eA)
+
+/-- The data words of the input memory regions for the contents `xm`. -/
+def dataOf (spec : EquivSpec) (xm : W32 → W32) : List (W32 × W32) :=
+  spec.memWords.map fun p => (p.1, xm p.1)
 
 /-- **A concrete counterexample refutes the spec**: if on the register values `x` (inputs and all
-other registers) the abstract runs of A and B end with different outcomes, then `Refuted` — witnessed
-by the hosted loader's states with the registers set to `x` (the start states `EquivCheck` tests). -/
+other registers) and the memory contents `xm` the abstract runs of A and B end with different
+outcomes (for every memory consistent with `xm`), then `Refuted` — witnessed by the hosted loader's
+states with the programs and the input words loaded and the registers set (the start states
+`EquivCheck` tests). -/
 theorem refuted_of_ends (spec : EquivSpec) (hvA : spec.progA.code.valid = true)
-    (hvB : spec.progB.code.valid = true) (hlA : spec.progA.code.loadable = true)
-    (hlB : spec.progB.code.loadable = true) (x : Reg → W32) (hx : spec.Admissible x)
-    (hin : ∀ p ∈ spec.inputs, p.1 ≠ 0) (h : spec.AbsDiffer x x x) :
+    (hvB : spec.progB.code.valid = true) (hbA : spec.progA.code.base = textBase)
+    (hbB : spec.progB.code.base = textBase)
+    (hlA : loadableAddrs (spec.progA.code.pairs.map Prod.fst ++ spec.memWords.map Prod.fst) = true)
+    (hlB : loadableAddrs (spec.progB.code.pairs.map Prod.fst ++ spec.memWords.map Prod.fst) = true)
+    (x : Reg → W32) (xm : W32 → W32) (hx : spec.Admissible x xm)
+    (hin : ∀ p ∈ spec.inputs, p.1 ≠ 0)
+    (h : ∀ MA MB : W32 → UInt8, spec.MemOK xm MA true false → spec.MemOK xm MB true false →
+      spec.AbsDiffer x x x MA MB true false true false) :
     spec.Refuted := by
-  obtain ⟨hA, hxA⟩ := Loaded.exists hlA x
-  obtain ⟨hB, hxB⟩ := Loaded.exists hlB x
-  have hiA : spec.HoldsInput x (setRegs (load spec.progA.code.image) x) :=
-    fun p hp => hxA p.1 (hin p hp)
-  have hiB : spec.HoldsInput x (setRegs (load spec.progB.code.image) x) :=
-    fun p hp => hxB p.1 (hin p hp)
-  have hsame : ∀ (s : State), (∀ j, j ≠ 0 → readReg s j = x j) →
-      start spec.progA.code spec.inputs x x = start spec.progA.code spec.inputs x (readReg s) ∧
-      start spec.progB.code spec.inputs x x = start spec.progB.code spec.inputs x (readReg s) := by
-    intro s hs
+  have hdm : (spec.dataOf xm).map Prod.fst = spec.memWords.map Prod.fst := by
+    simp [dataOf]
+  obtain ⟨hA, hxA, hkA, heA, hdA⟩ := Loaded.exists (spec.dataOf xm) hbA (by rw [hdm]; exact hlA) x
+  obtain ⟨hB, hxB, hkB, heB, hdB⟩ := Loaded.exists (spec.dataOf xm) hbB (by rw [hdm]; exact hlB) x
+  have holds : ∀ (s : State), (∀ j, j ≠ 0 → readReg s j = x j) → kernelMode s = true →
+      erlSet s = false →
+      (∀ p ∈ spec.dataOf xm, ∀ k ∈ [0, 1, 2, 3],
+        readMemByte s (p.1 + BitVec.ofNat 32 k) = some (byteOfValue profile.bigEndianMem 4 p.2 k)) →
+      spec.HoldsInput x xm s := by
+    intro s hx' hk he hd
+    refine ⟨fun p hp => hx' p.1 (hin p hp), fun _ => ⟨hk, he⟩, fun p hp k hk' => ?_⟩
+    exact hd (p.1, xm p.1) (List.mem_map.2 ⟨p, hp, rfl⟩) k hk'
+  have hiA := holds _ hxA hkA heA hdA
+  have hiB := holds _ hxB hkB heB hdB
+  have hsame : ∀ (c : Code) (s : State), (∀ j, j ≠ 0 → readReg s j = x j) →
+      start c spec.inputs x x = start c spec.inputs x (readReg s) := by
+    intro c s hs
     have : withInputs spec.inputs x x = withInputs spec.inputs x (readReg s) := by
       funext j
       unfold withInputs
       by_cases hj : j = 0
       · simp [hj]
       · simp only [hj, ↓reduceIte, hs j hj]
-    simp only [start, this, and_self]
-  have hdA : spec.AbsDiffer x (readReg (setRegs (load spec.progA.code.image) x)) x := by
-    unfold AbsDiffer; rw [← (hsame _ hxA).1]; exact h
-  obtain ⟨tA, eA, hfA, hPA, hobsA⟩ := Ends.sound hvA hdA hA.frame (abs_start hA hiA)
-  have hPA' : Ends spec.progB.code (fun eB => eA.observe spec.outputs ≠ eB.observe spec.outputs)
-      (start spec.progB.code spec.inputs x (readReg (setRegs (load spec.progB.code.image) x))) := by
-    rw [← (hsame _ hxB).2]; exact hPA
-  obtain ⟨tB, eB, hfB, hPB, hobsB⟩ := Ends.sound hvB hPA' hB.frame (abs_start hB hiB)
-  exact ⟨x, hx, _, _, hA, hB, hiA, hiB, tA, tB, hfA, hfB, by rw [hobsA, hobsB]; exact hPB⟩
+    funext M km erl
+    simp only [start, this]
+  have mA := memOK_of_holdsInput hiA
+  have mB := memOK_of_holdsInput hiB
+  rw [hkA, heA] at mA
+  rw [hkB, heB] at mB
+  have hd := h _ _ mA mB
+  unfold AbsDiffer at hd
+  rw [hsame _ _ hxA, hsame _ _ hxB] at hd
+  obtain ⟨tA, eA, hfA, hPA, hobsA⟩ := Ends.sound hvA hd hA.frame
+    (by have := abs_start hA hiA.1; rwa [hkA, heA] at this)
+  obtain ⟨tB, eB, hfB, hPB, hobsB⟩ := Ends.sound hvB hPA hB.frame
+    (by have := abs_start hB hiB.1; rwa [hkB, heB] at this)
+  exact ⟨x, xm, hx, _, _, hA, hB, hiA, hiB, tA, tB, hfA, hfB, by rw [hobsA, hobsB]; exact hPB⟩
 
 end EquivSpec
 end Equiv

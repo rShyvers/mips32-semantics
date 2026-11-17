@@ -1,5 +1,6 @@
 import Semantics.Specs.Lemmas
 import Semantics.Specs.Fetch
+import Semantics.Equiv.Mem
 
 /-!
 # Equiv.Basic — programs in memory, running to an exit, and a symbolic executor proved sound
@@ -21,10 +22,14 @@ engine every equivalence proof goes through.
   time, or an instruction before that takes an exception (`t` is then the state after it). It is
   deterministic (`Finishes.det`) and it is `run` (`Finishes.run_eq`).
 * `Outcome`, `observe`: what is compared at the end — a normal exit with the values of the output
-  registers, or an exception with its `Cause.ExcCode`.
-* `AState`, `astep`, `Ends`: an abstract machine over `pc`, the pending branch and a register
-  function, for the instructions the executor knows (the integer ALU without memory, `add`/`sub`
-  with their overflow trap, `syscall`, `break`, the delay-slot branches and `j`). `Ends.sound` is the
+  registers and the bytes of the output memory regions (read with `readMemByte`), or an exception with
+  its `Cause.ExcCode` (e.g. Address Error from a misaligned load or store).
+* `AState`, `astep`, `Ends`: an abstract machine over `pc`, the pending branch, a register function
+  and a physical-memory function (`Mem.lean`) with the mode bits that fix the translation, for the
+  instructions the executor knows: the integer ALU, `add`/`sub` with their overflow trap, `syscall`,
+  `break`, the loads and stores `lb lbu lh lhu lw sb sh sw` (Address Error when misaligned or not
+  accessible; a store that would overwrite the program's own words is not handled), the delay-slot
+  branches and `j`. `Ends.sound` is the
   single soundness theorem: if the abstract run from an abstraction of `s` ends in some `e`, then
   `step` from `s` ends (`Finishes`) in a state whose outcome is the one `e` describes. Symbolic
   execution of a concrete program is evaluation of `astep` (`Tactic.lean`).
@@ -196,25 +201,35 @@ theorem Finishes.run_eq {stop : W32} {s t : State} (h : Finishes stop s t) :
     | zero => exact hne
     | succ m => exact hfirst m (by omega)
 
-/-- **What is observed at the end of a run**: a normal exit with the values of the output registers,
-or an exception with its `Cause.ExcCode`. -/
+/-- **What is observed at the end of a run**: a normal exit with the values of the output registers
+and the bytes of the output memory regions, or an exception with its `Cause.ExcCode`. -/
 inductive Outcome where
-  | exit (outputs : List W32)
+  | exit (outputs : List W32) (memory : List (Option UInt8))
   | exception (excCode : W32)
   deriving Repr, DecidableEq
 
-/-- The outcome of the end state `t`, with output registers `outs`. -/
-def observe (outs : List Reg) (t : State) : Outcome :=
-  if t.cp0Status &&& statusExlMask = 0#32 then .exit (outs.map (readReg t))
+/-- The virtual byte addresses of memory regions given as (base, length in bytes). -/
+def regionBytes (rs : List (W32 × Nat)) : List W32 :=
+  rs.flatMap fun r => (List.range r.2).map fun i => r.1 + BitVec.ofNat 32 i
+
+/-- The outcome of the end state `t`, with output registers `outs` and output memory regions
+`memOut` (base, length in bytes; read with `readMemByte`, so through the MMU). -/
+def observe (outs : List Reg) (memOut : List (W32 × Nat)) (t : State) : Outcome :=
+  if t.cp0Status &&& statusExlMask = 0#32 then
+    .exit (outs.map (readReg t)) ((regionBytes memOut).map (readMemByte t))
   else .exception (causeExcCode t)
 
 /-! ## The abstract machine -/
 
-/-- An abstract state: `pc`, the pending branch target, the register values. -/
+/-- An abstract state: `pc`, the pending branch target, the register values, the physical memory,
+Kernel Mode and `Status.ERL` (which fix the address translation). -/
 structure AState where
   pc : W32
   pb : Option W32
   regs : Reg → W32
+  mem : W32 → UInt8
+  km : Bool
+  erl : Bool
 
 /-- Register write on the abstract register function (`$zero` ignores writes, as `writeReg`). -/
 def wr (R : Reg → W32) (r : Reg) (v : W32) : Reg → W32 :=
@@ -301,6 +316,63 @@ def branchOp (pc : W32) (R : Reg → W32) : Instruction → Option W32
     some (((pc + 4#32) &&& 0xf0000000#32) ||| ((target &&& 0x3FFFFFF#32) <<< 2))
   | _ => none
 
+/-- A store at physical `pa` of `n` bytes does not touch the program's words. -/
+def storeSafe (c : Code) (km erl : Bool) (pa : W32) (n : Nat) : Bool :=
+  (List.range c.words.length).all fun k =>
+    match aWordPA km erl (c.addr k) with
+    | none => true
+    | some q => (List.range 4).all fun j => (List.range n).all fun i =>
+        q + BitVec.ofNat 32 j != pa + BitVec.ofNat 32 i
+
+/-- The effect of a load or store. -/
+inductive MemEffect where
+  | load (r : Reg) (v : W32)
+  | store (M : W32 → UInt8)
+  | fault (code : W32)
+  | overwritesCode
+
+/-- **Loads and stores** (`lb lbu lh lhu lw sb sh sw`), as in `Semantics/Exec/Memory.lean`: a
+misaligned or inaccessible address is an Address Error (AdEL for a load, AdES for a store); a store
+that would overwrite the program's own words is not handled (`overwritesCode`, the run is stuck). -/
+def memOp (c : Code) (a : AState) : Instruction → Option MemEffect
+  | .lw rs rt imm => some <|
+    match aReadWord a.mem a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdEL
+    | some v => .load (regIdx rt) v
+  | .lh rs rt imm => some <|
+    match aReadHalf a.mem a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdEL
+    | some h => .load (regIdx rt) (signExt16 h)
+  | .lhu rs rt imm => some <|
+    match aReadHalf a.mem a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdEL
+    | some h => .load (regIdx rt) h
+  | .lb rs rt imm => some <|
+    match aReadByte a.mem a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdEL
+    | some b => .load (regIdx rt) (signExtByte b)
+  | .lbu rs rt imm => some <|
+    match aReadByte a.mem a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdEL
+    | some b => .load (regIdx rt) (zeroExtByte b)
+  | .sw rs rt imm => some <|
+    match aWordPA a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdES
+    | some pa => if storeSafe c a.km a.erl pa 4 then .store (aWriteWord a.mem pa (a.regs (regIdx rt)))
+      else .overwritesCode
+  | .sh rs rt imm => some <|
+    match aHalfPA a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdES
+    | some pa => if storeSafe c a.km a.erl pa 2 then .store (aWriteHalf a.mem pa (a.regs (regIdx rt)))
+      else .overwritesCode
+  | .sb rs rt imm => some <|
+    match aBytePA a.km a.erl (a.regs (regIdx rs) + signExt16 imm) with
+    | none => .fault excCodeAdES
+    | some pa => if storeSafe c a.km a.erl pa 1 then
+        .store (aWriteByte a.mem pa ((a.regs (regIdx rt)) &&& 0xff#32).toNat.toUInt8)
+      else .overwritesCode
+  | _ => none
+
 /-- The result of one abstract step. -/
 inductive AStep where
   | next (b : AState)
@@ -315,15 +387,25 @@ def astep (c : Code) (a : AState) : AStep :=
   match c.instrAt a.pc with
   | none => .stuck
   | some i =>
+    match memOp c a i with
+    | some (.load r v) =>
+      .next ⟨(match a.pb with | none => a.pc + 4#32 | some t => t), none, wr a.regs r v, a.mem, a.km,
+        a.erl⟩
+    | some (.store M) =>
+      .next ⟨(match a.pb with | none => a.pc + 4#32 | some t => t), none, a.regs, M, a.km, a.erl⟩
+    | some (.fault code) => .trap code
+    | some .overwritesCode => .stuck
+    | none =>
     match simpleOp a.regs i with
     | some (.write r v) =>
-      .next ⟨(match a.pb with | none => a.pc + 4#32 | some t => t), none, wr a.regs r v⟩
+      .next ⟨(match a.pb with | none => a.pc + 4#32 | some t => t), none, wr a.regs r v, a.mem, a.km,
+        a.erl⟩
     | some (.trap code) => .trap code
     | none =>
       match a.pb with
       | none =>
         match branchOp a.pc a.regs i with
-        | some t => .next ⟨a.pc + 4#32, some t, a.regs⟩
+        | some t => .next ⟨a.pc + 4#32, some t, a.regs, a.mem, a.km, a.erl⟩
         | none => .stuck
       | some _ => .stuck
 
@@ -332,9 +414,10 @@ inductive AEnd where
   | exit (a : AState)
   | trap (code : W32)
 
-/-- The outcome an abstract end describes, with output registers `outs`. -/
-def AEnd.observe (outs : List Reg) : AEnd → Outcome
-  | .exit a => .exit (outs.map a.regs)
+/-- The outcome an abstract end describes, with output registers `outs` and output memory regions
+`memOut`. -/
+def AEnd.observe (outs : List Reg) (memOut : List (W32 × Nat)) : AEnd → Outcome
+  | .exit a => .exit (outs.map a.regs) ((regionBytes memOut).map (aReadByte a.mem a.km a.erl))
   | .trap code => .exception code
 
 /-- **The abstract run from `a` ends in an `AEnd` satisfying `P`** (continuation style, so that a
@@ -362,6 +445,7 @@ structure Abs (a : AState) (s : State) : Prop where
   pc : s.pc = a.pc
   pb : s.pendingBranch = a.pb
   regs : ∀ j, readReg s j = a.regs j
+  memRel : MemRel s a.mem a.km a.erl
 
 /-! ## Soundness -/
 
@@ -429,6 +513,152 @@ theorem execInstr_branch (s : State) (i : Instruction) (t : W32) (hpb : s.pendin
     exec_unfold
     all_goals first | rfl | (split <;> simp_all)
 
+/-- The bytes a store may change: every byte outside `[pa, pa + n)` is unchanged. -/
+def WritesOnly (M M0 : W32 → UInt8) (pa : W32) (n : Nat) : Prop :=
+  ∀ x, (∀ i < n, pa + BitVec.ofNat 32 i ≠ x) → M x = M0 x
+
+theorem writesOnly_byte (M : W32 → UInt8) (pa : W32) (b : UInt8) :
+    WritesOnly (aWriteByte M pa b) M pa 1 := by
+  intro x hx
+  have h0 := hx 0 (by omega)
+  simp only [BitVec.add_zero] at h0
+  simp [aWriteByte, aPut, h0]
+
+theorem writesOnly_half (M : W32 → UInt8) (pa v : W32) :
+    WritesOnly (aWriteHalf M pa v) M pa 2 := by
+  intro x hx
+  have h0 := hx 0 (by omega); have h1 := hx 1 (by omega)
+  simp only [BitVec.add_zero] at h0
+  simp [aWriteHalf, aPut, h0, h1]
+
+theorem writesOnly_word (M : W32 → UInt8) (pa v : W32) :
+    WritesOnly (aWriteWord M pa v) M pa 4 := by
+  intro x hx
+  have h0 := hx 0 (by omega); have h1 := hx 1 (by omega)
+  have h2 := hx 2 (by omega); have h3 := hx 3 (by omega)
+  simp only [BitVec.add_zero] at h0
+  simp [aWriteWord, aPut, h0, h1, h2, h3]
+
+/-- A store that `storeSafe` admits leaves every word of the program readable as before. -/
+theorem storeSafe_fetch {c : Code} {km erl : Bool} {M M0 : W32 → UInt8} {pa : W32} {n : Nat}
+    (hs : storeSafe c km erl pa n = true) (hw : WritesOnly M M0 pa n) {k : Nat}
+    (hk : k < c.words.length) : aReadWord M km erl (c.addr k) = aReadWord M0 km erl (c.addr k) := by
+  unfold storeSafe at hs
+  rw [List.all_eq_true] at hs
+  have hk' := hs k (List.mem_range.2 hk)
+  unfold aReadWord
+  cases hq : aWordPA km erl (c.addr k) with
+  | none => rfl
+  | some q =>
+    rw [hq] at hk'
+    simp only [List.all_eq_true, List.mem_range, bne_iff_ne, ne_eq] at hk'
+    have hb : ∀ j < 4, M (q + BitVec.ofNat 32 j) = M0 (q + BitVec.ofNat 32 j) :=
+      fun j hj => hw _ (fun i hi h => hk' j hj i hi h.symm)
+    have e0 := hb 0 (by omega)
+    simp only [BitVec.add_zero] at e0
+    simp only [Option.map_some]
+    rw [e0, hb 1 (by omega), hb 2 (by omega), hb 3 (by omega)]
+
+/-- The load arm of `execInstr` (any delay-slot state). -/
+theorem execInstr_load {c : Code} {a : AState} {s : State} {i : Instruction} {r : Reg} {v : W32}
+    (hm : MemRel s a.mem a.km a.erl) (hR : a.regs = readReg s)
+    (h : memOp c a i = some (.load r v)) : execInstr s i = mkNext s (writeReg s r v) := by
+  cases i <;> simp only [memOp, reduceCtorEq, Option.some.injEq] at h
+  all_goals rw [hR] at h
+  all_goals first
+    | (split at h <;> (try split at h) <;> simp only [reduceCtorEq] at h <;> done)
+    | (rw [execInstr_eq_body s _ (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)]
+       exec_unfold
+       first | rw [hm.readWord] | rw [hm.readHalf] | rw [hm.readByte]
+       split at h <;> rename_i heq <;> simp only [reduceCtorEq, MemEffect.load.injEq] at h
+       obtain ⟨rfl, rfl⟩ := h
+       simp only [heq])
+
+/-- The fault arm of a load or store: Address Error. -/
+theorem execInstr_fault {c : Code} {a : AState} {s : State} {i : Instruction} {code : W32}
+    (hm : MemRel s a.mem a.km a.erl) (hR : a.regs = readReg s)
+    (h : memOp c a i = some (.fault code)) :
+    ∃ va, execInstr s i = takeAddressException s code va ∧ code.toNat < 32 := by
+  cases i <;> simp only [memOp, reduceCtorEq, Option.some.injEq] at h
+  all_goals
+    rw [hR] at h
+    rw [execInstr_eq_body s _ (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)]
+    exec_unfold
+    first
+      | rw [hm.readWord]
+      | rw [hm.readHalf]
+      | rw [hm.readByte]
+      | rw [hm.writeWord]
+      | rw [hm.writeHalf]
+      | rw [hm.writeByte]
+    split at h
+    · rename_i heq
+      simp only [MemEffect.fault.injEq] at h
+      subst h
+      refine ⟨?_, ?_, ?_⟩
+      rotate_left
+      · simp only [heq, Option.map_none]; rfl
+      · decide
+    · (try split at h) <;> simp only [reduceCtorEq] at h
+
+/-- The store arm: the state after the store, with the abstract memory it describes. -/
+theorem execInstr_store {c : Code} {a : AState} {s : State} {i : Instruction} {M : W32 → UInt8}
+    (hm : MemRel s a.mem a.km a.erl) (hR : a.regs = readReg s)
+    (h : memOp c a i = some (.store M)) :
+    ∃ t pa n, execInstr s i = mkNext s t ∧ t.regs = s.regs ∧ t.cp0Status = s.cp0Status ∧
+      t.standby = s.standby ∧ t.pc = s.pc ∧ t.pendingBranch = s.pendingBranch ∧
+      MemRel t M a.km a.erl ∧ storeSafe c a.km a.erl pa n = true ∧ WritesOnly M a.mem pa n := by
+  cases i <;> simp only [memOp, reduceCtorEq, Option.some.injEq] at h
+  case sw rs rt imm =>
+    rw [hR] at h
+    rw [execInstr_eq_body s _ (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)]
+    exec_unfold
+    rw [hm.writeWord]
+    split at h
+    · simp only [reduceCtorEq] at h
+    · rename_i pa heq
+      split at h
+      · rename_i hsafe
+        simp only [MemEffect.store.injEq] at h
+        subst h
+        simp only [heq, Option.map_some]
+        exact ⟨_, pa, _, rfl, rfl, rfl, rfl, rfl, rfl, (hm.put4 pa _).of_eq rfl rfl, hsafe,
+          writesOnly_word _ _ _⟩
+      · simp only [reduceCtorEq] at h
+  case sh rs rt imm =>
+    rw [hR] at h
+    rw [execInstr_eq_body s _ (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)]
+    exec_unfold
+    rw [hm.writeHalf]
+    split at h
+    · simp only [reduceCtorEq] at h
+    · rename_i pa heq
+      split at h
+      · rename_i hsafe
+        simp only [MemEffect.store.injEq] at h
+        subst h
+        simp only [heq, Option.map_some]
+        exact ⟨_, pa, _, rfl, rfl, rfl, rfl, rfl, rfl, (hm.put2 pa _).of_eq rfl rfl, hsafe,
+          writesOnly_half _ _ _⟩
+      · simp only [reduceCtorEq] at h
+  case sb rs rt imm =>
+    rw [hR] at h
+    rw [execInstr_eq_body s _ (Or.inl rfl) (Or.inl rfl) (Or.inl rfl)]
+    exec_unfold
+    rw [hm.writeByte]
+    split at h
+    · simp only [reduceCtorEq] at h
+    · rename_i pa heq
+      split at h
+      · rename_i hsafe
+        simp only [MemEffect.store.injEq] at h
+        subst h
+        simp only [heq, Option.map_some]
+        exact ⟨_, pa, _, rfl, rfl, rfl, rfl, rfl, rfl, (hm.put pa _).of_eq rfl rfl, hsafe,
+          writesOnly_byte _ _ _⟩
+      · simp only [reduceCtorEq] at h
+  all_goals (rw [hR] at h; split at h <;> simp only [reduceCtorEq] at h)
+
 theorem causeExcCode_takeException (s : State) (code : W32) (h : code.toNat < 32) :
     causeExcCode (timerTick (takeException s code)) = code := by
   have hc : code &&& 31#32 = code := by
@@ -480,22 +710,27 @@ theorem astep_next_sound {c : Code} {a b : AState} {s : State} (hv : c.valid = t
     rw [← ha.pc] at hi
     obtain ⟨w, hfetch, hdec⟩ := hf.fetch_at hv hi
     have hstep := step_fetches_from_memory s w i hfetch hdec hf.executes
-    split at h
-    · rename_i r v hw
-      rw [hR] at hw
-      cases h
-      rw [execInstr_write s i r v hw] at hstep
+    -- a register write (load or ALU), in or out of a delay slot
+    have writeCase : ∀ (r : Reg) (v : W32), execInstr s i = mkNext s (writeReg s r v) →
+        b = ⟨(match a.pb with | none => a.pc + 4#32 | some t => t), none, wr a.regs r v, a.mem, a.km,
+          a.erl⟩ →
+        Abs b (step s) ∧ Frame c (step s) ∧ ¬ TakesException s := by
+      intro r v hex hb
+      subst hb
+      rw [hex] at hstep
       unfold mkNext advance at hstep
       cases hpb : s.pendingBranch with
       | none =>
         rw [hpb] at hstep
         have hapb : a.pb = none := by rw [← ha.pb, hpb]
-        refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_⟩
+        refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_, ?_⟩
         · rw [hstep, hapb]; simp [writeReg_pc, ha.pc]
         · rw [hstep]; simp [writeReg_proj_pendingBranch, hpb]
         · intro j; rw [hstep]
           show readReg (writeReg s r v) j = _
           rw [readReg_writeReg_wr s r v hf.regFile j, hR]
+        · rw [hstep]; exact ha.memRel.of_eq (by simp [writeReg_proj_mem])
+            (by simp [writeReg_proj_cp0Status])
         · exact frameW r v _ (by rw [hstep]; simp [writeReg_proj_mem])
             (by rw [hstep]; simp [writeReg_proj_cp0Status])
             (by rw [hstep]; simp [writeReg_proj_standby]) (by rw [hstep]; rfl)
@@ -503,33 +738,90 @@ theorem astep_next_sound {c : Code} {a b : AState} {s : State} (hv : c.valid = t
       | some t =>
         rw [hpb] at hstep
         have hapb : a.pb = some t := by rw [← ha.pb, hpb]
-        refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_⟩
+        refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_, ?_⟩
         · rw [hstep, hapb]; rfl
         · rw [hstep]; rfl
         · intro j; rw [hstep]
           show readReg (writeReg s r v) j = _
           rw [readReg_writeReg_wr s r v hf.regFile j, hR]
+        · rw [hstep]; exact ha.memRel.of_eq (by simp [writeReg_proj_mem])
+            (by simp [writeReg_proj_cp0Status])
         · exact frameW r v _ (by rw [hstep]; simp [writeReg_proj_mem])
             (by rw [hstep]; simp [writeReg_proj_cp0Status])
             (by rw [hstep]; simp [writeReg_proj_standby]) (by rw [hstep]; rfl)
         · exact noExc _ hstep (by simp [writeReg_proj_cp0Status])
+    split at h
+    · rename_i r v hmo
+      cases h
+      exact writeCase r v (execInstr_load ha.memRel hR hmo) rfl
+    · rename_i M hmo
+      cases h
+      obtain ⟨t, pa, n, hex, hreg, hst, hsb, hpc, hpb, hrel, hsafe, hwo⟩ :=
+        execInstr_store ha.memRel hR hmo
+      rw [hex] at hstep
+      unfold mkNext advance at hstep
+      have hfr : ∀ x : State, x.physMem = t.physMem → x.cp0Status = s.cp0Status →
+          x.standby = s.standby → x.regs = s.regs → Frame c x ∧ MemRel x M a.km a.erl := by
+        intro x hxm hxs hxsb hxr
+        have hrel' : MemRel x M a.km a.erl := hrel.of_eq hxm (by rw [hxs, hst])
+        refine ⟨⟨fun k hk => ?_, ?_, ?_, ?_, ?_, ?_⟩, hrel'⟩
+        · rw [hrel'.readWord, storeSafe_fetch hsafe hwo hk, ← ha.memRel.readWord]
+          exact hf.fetch k hk
+        · rw [hxsb]; exact hf.awake
+        · unfold interruptsEnabled; rw [hxs]; exact hf.interruptsOff
+        · rw [hxr]; exact hf.regFile
+        · show x.regs.getD 0 0#32 = 0#32
+          rw [hxr]; exact hf.zeroReg
+        · rw [hxs]; exact hf.exlClear
+      cases hspb : s.pendingBranch with
+      | none =>
+        rw [hpb, hspb] at hstep
+        have hapb : a.pb = none := by rw [← ha.pb, hspb]
+        obtain ⟨hF, hM⟩ := hfr (step s) (by rw [hstep]; rfl) (by rw [hstep]; dsimp only; exact hst)
+          (by rw [hstep]; dsimp only; exact hsb) (by rw [hstep]; dsimp only; exact hreg)
+        refine ⟨⟨?_, ?_, ?_, hM⟩, hF, noExc _ hstep (by simp [hst])⟩
+        · rw [hstep, hapb]; simp [hpc, ha.pc]
+        · rw [hstep]; simp
+        · intro j; rw [hstep]
+          show t.regs.getD j.val 0#32 = _
+          rw [hreg]; exact ha.regs j
+      | some tg =>
+        rw [hpb, hspb] at hstep
+        have hapb : a.pb = some tg := by rw [← ha.pb, hspb]
+        obtain ⟨hF, hM⟩ := hfr (step s) (by rw [hstep]; rfl) (by rw [hstep]; dsimp only; exact hst)
+          (by rw [hstep]; dsimp only; exact hsb) (by rw [hstep]; dsimp only; exact hreg)
+        refine ⟨⟨?_, ?_, ?_, hM⟩, hF, noExc _ hstep (by simp [hst])⟩
+        · rw [hstep, hapb]; rfl
+        · rw [hstep]; rfl
+        · intro j; rw [hstep]
+          show t.regs.getD j.val 0#32 = _
+          rw [hreg]; exact ha.regs j
     · cases h
-    · split at h
-      · rename_i hpb
-        have hpb' : s.pendingBranch = none := by rw [ha.pb, hpb]
-        split at h
-        · rename_i t hbr
-          rw [hR, ← ha.pc] at hbr
-          cases h
-          rw [execInstr_branch s i t hpb' hbr] at hstep
-          refine ⟨⟨?_, ?_, ?_⟩, ?_, ?_⟩
-          · rw [hstep]; simp [ha.pc]
-          · rw [hstep]; rfl
-          · intro j; rw [hstep]; exact ha.regs j
-          · rw [hstep]; exact hf.of_eq rfl rfl rfl hf.regFile hf.zeroReg
-          · exact noExc _ hstep rfl
-        · cases h
+    · cases h
+    · rename_i hmo
+      split at h
+      · rename_i r v hw
+        rw [hR] at hw
+        cases h
+        exact writeCase r v (execInstr_write s i r v hw) rfl
       · cases h
+      · split at h
+        · rename_i hpb
+          have hpb' : s.pendingBranch = none := by rw [ha.pb, hpb]
+          split at h
+          · rename_i t hbr
+            rw [hR, ← ha.pc] at hbr
+            cases h
+            rw [execInstr_branch s i t hpb' hbr] at hstep
+            refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_, ?_⟩
+            · rw [hstep]; simp [ha.pc]
+            · rw [hstep]; rfl
+            · intro j; rw [hstep]; exact ha.regs j
+            · rw [hstep]; exact ha.memRel.of_eq rfl rfl
+            · rw [hstep]; exact hf.of_eq rfl rfl rfl hf.regFile hf.zeroReg
+            · exact noExc _ hstep rfl
+          · cases h
+        · cases h
 
 /-- **Soundness of one abstract step**, `trap` case. -/
 theorem astep_trap_sound {c : Code} {a : AState} {s : State} {code : W32} (hv : c.valid = true)
@@ -545,31 +837,44 @@ theorem astep_trap_sound {c : Code} {a : AState} {s : State} {code : W32} (hv : 
     have hstep := step_fetches_from_memory s w i hfetch hdec hf.executes
     split at h
     · cases h
-    · rename_i code' hw
+    · cases h
+    · rename_i code' hmo
       cases h
-      rw [hR] at hw
-      obtain ⟨hex, hlt⟩ := execInstr_trap s i code hw
+      obtain ⟨va, hex, hlt⟩ := execInstr_fault ha.memRel hR hmo
       rw [hex] at hstep
       refine ⟨?_, ?_⟩
-      · unfold TakesException; rw [hstep]; exact exl_takeException s code
-      · rw [hstep]; exact causeExcCode_takeException s code hlt
+      · unfold TakesException; rw [hstep]
+        exact exl_takeException { s with cp0BadVAddr := va } code
+      · rw [hstep]; exact causeExcCode_takeException { s with cp0BadVAddr := va } code hlt
+    · cases h
     · split at h
-      · split at h <;> cases h
       · cases h
+      · rename_i code' hw
+        cases h
+        rw [hR] at hw
+        obtain ⟨hex, hlt⟩ := execInstr_trap s i code hw
+        rw [hex] at hstep
+        refine ⟨?_, ?_⟩
+        · unfold TakesException; rw [hstep]; exact exl_takeException s code
+        · rw [hstep]; exact causeExcCode_takeException s code hlt
+      · split at h
+        · split at h <;> cases h
+        · cases h
 
 /-- **Soundness of the abstract run**: if the abstract run from `a` ends in some `e` with `P e`, then
 `step` from any state `s` described by `a` (in the frame) ends in a state `t` whose outcome is the
 one `e` describes. -/
 theorem Ends.sound {c : Code} {P : AEnd → Prop} (hv : c.valid = true) {a : AState}
     (h : Ends c P a) : ∀ {s : State}, Frame c s → Abs a s →
-      ∃ t e, Finishes c.exit s t ∧ P e ∧ ∀ outs, observe outs t = e.observe outs := by
+      ∃ t e, Finishes c.exit s t ∧ P e ∧ ∀ outs memOut, observe outs memOut t = e.observe outs memOut := by
   induction h with
   | @exit a hpc hP =>
     intro s hf ha
-    refine ⟨s, .exit a, .exit (by rw [ha.pc, hpc]), hP, fun outs => ?_⟩
+    refine ⟨s, .exit a, .exit (by rw [ha.pc, hpc]), hP, fun outs memOut => ?_⟩
     simp only [observe, hf.exlClear, ↓reduceIte, AEnd.observe]
     congr 1
-    exact List.map_congr_left (fun j _ => ha.regs j)
+    · exact List.map_congr_left (fun j _ => ha.regs j)
+    · exact List.map_congr_left (fun va _ => ha.memRel.readByte va)
   | @next a b hne hs _ ih =>
     intro s hf ha
     obtain ⟨hb, hf', hnx⟩ := astep_next_sound hv hf ha hs
@@ -578,16 +883,14 @@ theorem Ends.sound {c : Code} {P : AEnd → Prop} (hv : c.valid = true) {a : ASt
   | @trap a code hne hs hP =>
     intro s hf ha
     obtain ⟨hx, hcode⟩ := astep_trap_sound hv hf ha hs
-    refine ⟨_root_.step s, .trap code, .exception (by rw [ha.pc]; exact hne) hx, hP, fun outs => ?_⟩
+    refine ⟨_root_.step s, .trap code, .exception (by rw [ha.pc]; exact hne) hx, hP,
+      fun outs memOut => ?_⟩
     unfold TakesException at hx
     simp only [observe, AEnd.observe, hx, ↓reduceIte, hcode]
 
-/-- The abstraction of a loaded state: `$zero` reads 0 (`Frame.zeroReg`). -/
-theorem Loaded.abs {c : Code} {s : State} (h : Loaded c s) :
-    Abs ⟨c.base, none, fun j => if j = 0 then 0#32 else readReg s j⟩ s := by
-  refine ⟨h.atEntry, h.noDelaySlot, fun j => ?_⟩
-  by_cases hj : j = 0
-  · subst hj; simp [h.frame.zeroReg]
-  · simp [hj]
+/-- The memory relation of a state with its own bytes, mode and `ERL`. -/
+theorem MemRel.self (s : State) :
+    MemRel s (fun pa => (s.physMem.get? pa).getD 0) (kernelMode s) (erlSet s) :=
+  ⟨fun _ => rfl, rfl, rfl⟩
 
 end Equiv

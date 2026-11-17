@@ -58,6 +58,9 @@ end Reg
 /-- The input assignment given by a list of (register, value) pairs; 0 elsewhere. -/
 def inputOf (l : List (Reg × W32)) (j : Reg) : W32 := (l.lookup j).getD 0#32
 
+/-- Memory contents given by a list of (word address, value) pairs; 0 elsewhere. -/
+def memOf (l : List (W32 × W32)) (va : W32) : W32 := (l.lookup va).getD 0#32
+
 /-- The admissible values of one input register. -/
 inductive InputType where
   /-- any 32-bit word -/
@@ -84,6 +87,13 @@ structure Source where
   code : Code
   deriving Repr
 
+/-- An input memory region: `words` words from the virtual address `base`, each admissible for `ty`. -/
+structure MemRegion where
+  base : W32
+  words : Nat
+  ty : InputType := .any
+  deriving Repr
+
 /-- **What a user fills in**: two programs, the inputs (register and admissible values), the
 outputs. `fuel` bounds the symbolic execution of the tactics (a number of instructions; it is not
 part of `Holds`). -/
@@ -92,43 +102,65 @@ structure EquivSpec where
   progB : Source
   inputs : List (Reg × InputType)
   outputs : List Reg
+  /-- input memory regions (their contents are inputs) -/
+  memIn : List MemRegion := []
+  /-- output memory regions, (base, length in bytes), compared at the exit -/
+  memOut : List (W32 × Nat) := []
   fuel : Nat := 1000
   deriving Repr
 
 namespace EquivSpec
 
-/-- `x` assigns every input register an admissible value. -/
-def Admissible (spec : EquivSpec) (x : Reg → W32) : Prop :=
-  ∀ p ∈ spec.inputs, p.2.admits (x p.1) = true
+/-- The program uses declared memory (input or output regions); its runs are then compared in the
+hosted mode, Kernel Mode with `Status.ERL = 0`. -/
+def usesMemory (spec : EquivSpec) : Bool := !spec.memIn.isEmpty || !spec.memOut.isEmpty
 
-instance (spec : EquivSpec) (x : Reg → W32) : Decidable (spec.Admissible x) :=
-  inferInstanceAs (Decidable (∀ p ∈ spec.inputs, p.2.admits (x p.1) = true))
+/-- The words of the input memory regions: (virtual address, type). -/
+def memWords (spec : EquivSpec) : List (W32 × InputType) :=
+  spec.memIn.flatMap fun r => (List.range r.words).map fun i => (r.base + BitVec.ofNat 32 (4 * i), r.ty)
 
-/-- `s` holds the input `x` in the input registers. -/
-def HoldsInput (spec : EquivSpec) (x : Reg → W32) (s : State) : Prop :=
-  ∀ p ∈ spec.inputs, readReg s p.1 = x p.1
+/-- `x` assigns every input register, and `xm` every word of the input memory regions, an
+admissible value. -/
+def Admissible (spec : EquivSpec) (x : Reg → W32) (xm : W32 → W32) : Prop :=
+  (∀ p ∈ spec.inputs, p.2.admits (x p.1) = true) ∧ ∀ p ∈ spec.memWords, p.2.admits (xm p.1) = true
+
+instance (spec : EquivSpec) (x : Reg → W32) (xm : W32 → W32) : Decidable (spec.Admissible x xm) :=
+  inferInstanceAs (Decidable ((∀ p ∈ spec.inputs, p.2.admits (x p.1) = true) ∧
+    ∀ p ∈ spec.memWords, p.2.admits (xm p.1) = true))
+
+/-- `s` holds the input: `x` in the input registers; when memory is declared, `s` is in Kernel Mode
+with `Status.ERL = 0` and every word `va` of an input region holds `xm va` (its four bytes, in the
+profile's byte order, at `va`, …, `va + 3`). -/
+def HoldsInput (spec : EquivSpec) (x : Reg → W32) (xm : W32 → W32) (s : State) : Prop :=
+  (∀ p ∈ spec.inputs, readReg s p.1 = x p.1) ∧
+  (spec.usesMemory = true → kernelMode s = true ∧ erlSet s = false) ∧
+  ∀ p ∈ spec.memWords, ∀ k ∈ [0, 1, 2, 3],
+    readMemByte s (p.1 + BitVec.ofNat 32 k) = some (byteOfValue profile.bigEndianMem 4 (xm p.1) k)
 
 /-- **The two programs are equivalent.** Unfolded:
 
-for every input `x` (a value for each input register, admissible for its declared type),
+for every input `x`, `xm` (a value for each input register and each word of the input memory
+regions, admissible for its declared type),
 for all states `sA`, `sB`
   such that program A is loaded in `sA` and program B in `sB` (`Loaded`: the words in memory,
   `pc` at the first word, not in a delay slot, `Status.EXL = 0`, no interrupt can be taken, not in
   standby),
-  and both hold `x` in the input registers,
+  and both hold the input (`HoldsInput`: the input registers, and the input memory regions in
+  Kernel Mode with `ERL = 0` when memory is declared),
 there are end states `tA`, `tB` (`Finishes`: running `step` arrives at the program's exit, or an
 instruction before it takes an exception) such that
   the outcome of A in `tA` equals the outcome of B in `tB` (`observe`): both exit normally with
-  equal values in every output register, or both take an exception with the same `ExcCode`.
+  equal values in every output register and equal bytes in every output memory region, or both
+  take an exception with the same `ExcCode` (e.g. Address Error from a misaligned access).
 
 Every other register, memory outside the programs, the timer, … is arbitrary and may differ between
 `sA` and `sB`. -/
 def Holds (spec : EquivSpec) : Prop :=
-  ∀ x : Reg → W32, spec.Admissible x →
+  ∀ (x : Reg → W32) (xm : W32 → W32), spec.Admissible x xm →
   ∀ sA sB : State, Loaded spec.progA.code sA → Loaded spec.progB.code sB →
-    spec.HoldsInput x sA → spec.HoldsInput x sB →
+    spec.HoldsInput x xm sA → spec.HoldsInput x xm sB →
     ∃ tA tB, Finishes spec.progA.code.exit sA tA ∧ Finishes spec.progB.code.exit sB tB ∧
-      observe spec.outputs tA = observe spec.outputs tB
+      observe spec.outputs spec.memOut tA = observe spec.outputs spec.memOut tB
 
 /-- **The two programs are not equivalent, with a counterexample.** Unfolded:
 
@@ -136,18 +168,18 @@ there is an input `x` (admissible), states `sA` with A loaded and `sB` with B lo
 `x`, and end states `tA`, `tB` of their runs, such that the outcomes differ (an output register
 differs, or only one takes an exception, or the exception codes differ). -/
 def Refuted (spec : EquivSpec) : Prop :=
-  ∃ x : Reg → W32, spec.Admissible x ∧
+  ∃ (x : Reg → W32) (xm : W32 → W32), spec.Admissible x xm ∧
   ∃ sA sB : State, Loaded spec.progA.code sA ∧ Loaded spec.progB.code sB ∧
-    spec.HoldsInput x sA ∧ spec.HoldsInput x sB ∧
+    spec.HoldsInput x xm sA ∧ spec.HoldsInput x xm sB ∧
     ∃ tA tB, Finishes spec.progA.code.exit sA tA ∧ Finishes spec.progB.code.exit sB tB ∧
-      observe spec.outputs tA ≠ observe spec.outputs tB
+      observe spec.outputs spec.memOut tA ≠ observe spec.outputs spec.memOut tB
 
 /-- A refutation really refutes: `Finishes` is deterministic, so the end states of the
 counterexample are the only ones. -/
 theorem Refuted.not_holds {spec : EquivSpec} (h : spec.Refuted) : ¬ spec.Holds := by
   intro hh
-  obtain ⟨x, hx, sA, sB, hA, hB, hiA, hiB, tA, tB, hrA, hrB, hne⟩ := h
-  obtain ⟨tA', tB', hrA', hrB', heq⟩ := hh x hx sA sB hA hB hiA hiB
+  obtain ⟨x, xm, hx, sA, sB, hA, hB, hiA, hiB, tA, tB, hrA, hrB, hne⟩ := h
+  obtain ⟨tA', tB', hrA', hrB', heq⟩ := hh x xm hx sA sB hA hB hiA hiB
   rw [hrA.det hrA', hrB.det hrB'] at hne
   exact hne heq
 
@@ -158,14 +190,17 @@ register reads its input value `x r`, every other register its (arbitrary) value
 def withInputs (ins : List (Reg × InputType)) (x R : Reg → W32) : Reg → W32 :=
   fun j => if j = 0 then 0#32 else if ins.any (fun p => p.1 == j) then x j else R j
 
-/-- The abstract start state of program `c` holding input `x`. -/
-def start (c : Code) (ins : List (Reg × InputType)) (x R : Reg → W32) : AState :=
-  ⟨c.base, none, withInputs ins x R⟩
+/-- The abstract start state of program `c` holding input `x`, with memory `M`, Kernel Mode `km` and
+`ERL` `erl`. -/
+def start (c : Code) (ins : List (Reg × InputType)) (x R : Reg → W32) (M : W32 → UInt8)
+    (km erl : Bool) : AState :=
+  ⟨c.base, none, withInputs ins x R, M, km, erl⟩
 
 theorem abs_start {c : Code} {ins : List (Reg × InputType)} {x : Reg → W32} {s : State}
     (hl : Loaded c s) (hi : ∀ p ∈ ins, readReg s p.1 = x p.1) :
-    Abs (start c ins x (readReg s)) s := by
-  refine ⟨hl.atEntry, hl.noDelaySlot, fun j => ?_⟩
+    Abs (start c ins x (readReg s) (fun pa => (s.physMem.get? pa).getD 0) (kernelMode s) (erlSet s))
+      s := by
+  refine ⟨hl.atEntry, hl.noDelaySlot, fun j => ?_, MemRel.self s⟩
   simp only [start, withInputs]
   by_cases hj : j = 0
   · subst hj; simp [hl.frame.zeroReg]
@@ -178,24 +213,42 @@ theorem abs_start {c : Code} {ins : List (Reg × InputType)} {x : Reg → W32} {
       rw [← hpj]; exact this
     · rfl
 
-/-- The obligation of `holds_of_ends` for the input `x` and the other registers `RA`, `RB`: the
-abstract run of A ends, then the abstract run of B ends, and their outcomes agree. -/
-def AbsAgree (spec : EquivSpec) (x RA RB : Reg → W32) : Prop :=
-  Ends spec.progA.code (fun eA => Ends spec.progB.code
-      (fun eB => eA.observe spec.outputs = eB.observe spec.outputs)
-      (start spec.progB.code spec.inputs x RB))
-    (start spec.progA.code spec.inputs x RA)
+/-- What the abstract memory knows at the start: the mode when memory is declared, and the bytes of
+the input regions. -/
+def MemOK (spec : EquivSpec) (xm : W32 → W32) (M : W32 → UInt8) (km erl : Bool) : Prop :=
+  (spec.usesMemory = true → km = true ∧ erl = false) ∧
+  ∀ p ∈ spec.memWords, ∀ k ∈ [0, 1, 2, 3],
+    aReadByte M km erl (p.1 + BitVec.ofNat 32 k) = some (byteOfValue profile.bigEndianMem 4 (xm p.1) k)
 
-/-- **`Holds` from the abstract runs**: if, for every admissible input `x` and all values `RA`, `RB`
-of the other registers, the abstract runs agree (`AbsAgree`), the programs are equivalent. -/
+theorem memOK_of_holdsInput {spec : EquivSpec} {x : Reg → W32} {xm : W32 → W32} {s : State}
+    (h : spec.HoldsInput x xm s) :
+    spec.MemOK xm (fun pa => (s.physMem.get? pa).getD 0) (kernelMode s) (erlSet s) := by
+  refine ⟨h.2.1, fun p hp k hk => ?_⟩
+  rw [← (MemRel.self s).readByte]; exact h.2.2 p hp k hk
+
+/-- The obligation of `holds_of_ends`: the abstract run of A ends, then the abstract run of B ends,
+and their outcomes agree. -/
+def AbsAgree (spec : EquivSpec) (x RA RB : Reg → W32) (MA MB : W32 → UInt8) (kA eA kB eB : Bool) :
+    Prop :=
+  Ends spec.progA.code (fun eA' => Ends spec.progB.code
+      (fun eB' => eA'.observe spec.outputs spec.memOut = eB'.observe spec.outputs spec.memOut)
+      (start spec.progB.code spec.inputs x RB MB kB eB))
+    (start spec.progA.code spec.inputs x RA MA kA eA)
+
+/-- **`Holds` from the abstract runs**: if, for every admissible input `x`, `xm`, all values `RA`,
+`RB` of the other registers and all memories, modes and `ERL` bits consistent with the input
+(`MemOK`), the abstract runs agree (`AbsAgree`), the programs are equivalent. -/
 theorem holds_of_ends (spec : EquivSpec) (hvA : spec.progA.code.valid = true)
     (hvB : spec.progB.code.valid = true)
-    (h : ∀ x : Reg → W32, spec.Admissible x → ∀ RA RB : Reg → W32, spec.AbsAgree x RA RB) :
+    (h : ∀ (x : Reg → W32) (xm : W32 → W32), spec.Admissible x xm →
+      ∀ (RA RB : Reg → W32) (MA MB : W32 → UInt8) (kA eA kB eB : Bool),
+      spec.MemOK xm MA kA eA → spec.MemOK xm MB kB eB → spec.AbsAgree x RA RB MA MB kA eA kB eB) :
     spec.Holds := by
-  intro x hx sA sB hA hB hiA hiB
-  have hag := h x hx (readReg sA) (readReg sB)
-  obtain ⟨tA, eA, hfA, hPA, hobsA⟩ := Ends.sound hvA hag hA.frame (abs_start hA hiA)
-  obtain ⟨tB, eB, hfB, hPB, hobsB⟩ := Ends.sound hvB hPA hB.frame (abs_start hB hiB)
+  intro x xm hx sA sB hA hB hiA hiB
+  have hag := h x xm hx (readReg sA) (readReg sB) _ _ _ _ _ _ (memOK_of_holdsInput hiA)
+    (memOK_of_holdsInput hiB)
+  obtain ⟨tA, eA, hfA, hPA, hobsA⟩ := Ends.sound hvA hag hA.frame (abs_start hA hiA.1)
+  obtain ⟨tB, eB, hfB, hPB, hobsB⟩ := Ends.sound hvB hPA hB.frame (abs_start hB hiB.1)
   exact ⟨tA, tB, hfA, hfB, by rw [hobsA, hobsB]; exact hPB⟩
 
 end EquivSpec

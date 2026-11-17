@@ -103,29 +103,34 @@ instruction) either leaves the loop with `P`, or comes back to the head with `J`
 `m`, then the run from every such head state ends with `P`. -/
 theorem Ends.loop {c : Code} {P : AEnd → Prop} (head : W32) (J : (Reg → W32) → Prop)
     (m : (Reg → W32) → Nat) (hne : head ≠ c.exit)
-    (hbody : ∀ R, J (zeroR R) →
-      match astep c ⟨head, none, zeroR R⟩ with
+    (hbody : ∀ (R : Reg → W32) (M : W32 → UInt8) (km erl : Bool), J (zeroR R) →
+      match astep c ⟨head, none, zeroR R, M, km, erl⟩ with
       | .next b => Seg c head P (fun a' => a'.regs 0 = 0#32 ∧ J a'.regs ∧ m a'.regs < m (zeroR R)) b
       | .trap code => P (.trap code)
       | .stuck => False) :
-    ∀ R, R 0 = 0#32 → J R → Ends c P ⟨head, none, R⟩ := by
-  intro R h0 hR
-  induction hm : m R using Nat.strongRecOn generalizing R with
+    ∀ a : AState, a.pc = head → a.pb = none → a.regs 0 = 0#32 → J a.regs → Ends c P a := by
+  intro a hpc hpb h0 hR
+  induction hm : m a.regs using Nat.strongRecOn generalizing a with
   | _ k ih =>
+    have ha : a = ⟨head, none, a.regs, a.mem, a.km, a.erl⟩ := by
+      cases a; simp only at hpc hpb; subst hpc hpb; rfl
+    rw [ha]
+    generalize a.regs = R at h0 hR hm
+    generalize a.mem = M
+    generalize a.km = km
+    generalize a.erl = erl
     have hz : zeroR R = R := by
       funext j; unfold zeroR; by_cases hj : j = 0
       · subst hj; simp [h0]
       · simp [hj]
-    have hb := hbody R (by rw [hz]; exact hR)
+    have hb := hbody R M km erl (by rw [hz]; exact hR)
     rw [hz] at hb
-    cases hs : astep c ⟨head, none, R⟩ with
+    cases hs : astep c ⟨head, none, R, M, km, erl⟩ with
     | next b =>
       rw [hs] at hb
       refine .next hne hs (Ends.ofSeg ?_ hb)
-      rintro ⟨pc, pb, R'⟩ hpc hpb ⟨h0', hJ, hlt⟩
-      simp only at hpc hpb h0' hJ hlt
-      subst hpc hpb
-      exact ih (m R') (by omega) R' h0' hJ rfl
+      rintro a' hpc' hpb' ⟨h0', hJ, hlt⟩
+      exact ih (m a'.regs) (by omega) a' hpc' hpb' h0' hJ rfl
     | trap code => rw [hs] at hb; exact .trap hne hs hb
     | stuck => rw [hs] at hb; exact hb.elim
 
@@ -139,13 +144,14 @@ mentions the input only through `x`, which is then known to be `k` at `r`). -/
 theorem holds_of_enum (spec : EquivSpec) (hvA : spec.progA.code.valid = true)
     (hvB : spec.progB.code.valid = true) (r : Reg) (lo hi : Nat)
     (hty : (r, InputType.unsigned lo hi) ∈ spec.inputs)
-    (h : ∀ k ∈ List.range' lo (hi + 1 - lo), ∀ x : Reg → W32, spec.Admissible x →
-      ∀ RA RB : Reg → W32,
-      spec.AbsAgree (fun j => if j = r then BitVec.ofNat 32 k else x j) RA RB) :
+    (h : ∀ k ∈ List.range' lo (hi + 1 - lo), ∀ (x : Reg → W32) (xm : W32 → W32),
+      spec.Admissible x xm → ∀ (RA RB : Reg → W32) (MA MB : W32 → UInt8) (kA eA kB eB : Bool),
+      spec.MemOK xm MA kA eA → spec.MemOK xm MB kB eB →
+      spec.AbsAgree (fun j => if j = r then BitVec.ofNat 32 k else x j) RA RB MA MB kA eA kB eB) :
     spec.Holds := by
   apply holds_of_ends spec hvA hvB
-  intro x hx RA RB
-  have hr := hx _ hty
+  intro x xm hx RA RB MA MB kA eA kB eB hmA hmB
+  have hr := hx.1 _ hty
   simp only [InputType.admits, decide_eq_true_eq] at hr
   have hk : (x r).toNat ∈ List.range' lo (hi + 1 - lo) := by
     rw [List.mem_range']; exact ⟨(x r).toNat - lo, by omega, by omega⟩
@@ -153,7 +159,7 @@ theorem holds_of_enum (spec : EquivSpec) (hvA : spec.progA.code.valid = true)
     funext j; by_cases hj : j = r
     · subst hj; simp
     · simp [hj]
-  have := h _ hk x hx RA RB
+  have := h _ hk x xm hx RA RB MA MB kA eA kB eB hmA hmB
   rwa [hxeq] at this
 
 end EquivSpec
