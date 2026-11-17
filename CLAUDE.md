@@ -57,6 +57,7 @@ stripped) + manual-spec independence: `scripts/manual_independence.py` (token pr
   `Branch`, `Jump`, `Trap`, `Syscall`, `Cp0`, `Fpu*`), global theorems in `DecodeSpec`, `Exception`,
   `Fetch`, `SelfModifying`, `DelaySlot`, `Invariants`, `RegFileSize`, `Mode` (Kernel/User Mode), `Reset` (reset state, boot convention), `Mmu` (address translation), `Loader` (loader correctness), `Timer` (Count/Compare, timerTick, RDHWR/HWREna), `Interrupt` (interrupt delivery, WAIT standby, IntCtl/SRSCtl), `Hosted` (the environment layer vs `step`). Vocabulary: `Defs.lean`, `WellFormed.lean`. Plumbing: `Lemmas`, `Fixtures`,
   `Tactics` (the `step_spec` / `fp_step_spec` / `cp0_step_spec` proof scripts). Index and reading guide: `Specs/StepSpec.lean` (it holds no theorem).
+- Program equivalence (not trusted surface; replayed by `lake check`): `Semantics/Equiv/` = `Spec` (`EquivSpec`, `Holds` = for every admissible input both programs finish with the same outcome, `Refuted`), `Basic`/`Mem` (precondition `Loaded`, `Outcome`/`observe`, the abstract executor and its soundness `Ends.sound`), `Loader` (`Loaded.exists`: the precondition is satisfiable), `Loop` (`run_invariant`, relational `run_invariant₂`), `Tactic`/`ArithNorm` (`equiv_prove`, `equiv_refute`, `equiv_prove_loop`, `equiv_prove_enum`, `equiv_arith`), `Check` (the `EquivCheck` engine), `Examples` (the tests/equiv pairs proved or refuted).
 - Trusted surface: `Semantics/Statements.lean` (221 statements, proofs `sorry`, imported by nothing; it imports `Refine/Defs`, `Manual/*`, `FpOpsSpec`, `Manual/Accuracy`) + `Semantics/StatementsProofs.lean`
   (same statements proved from Specs) + `comparator.json`. `FpOpsFacts.lean`, `FpCompareFacts.lean` kernel-checked FP facts.
 - Independent manual spec (design + transcription guide in `docs/MANUAL-SPEC.md`): `Semantics/Manual/` = the manual's
@@ -75,7 +76,7 @@ stripped) + manual-spec independence: `scripts/manual_independence.py` (token pr
   re-transcribes Table 6.2 as `FPValue` because `Manual/` may not import `FpOpsSpec`); `Refine/ImplValid.lean` = `modelImpl_valid`.
 - Tests: in-build `#guard`/`example` in `Semantics/Tests/*.lean` (and in Specs); `tests/corpus` (vs MARS), `tests/equiv`, `tests/asm`
   (checked output), `tests/oracle/*.asm` + `encodings.list` (QEMU/LLVM oracle, directives below). Executables: `DiffHarness.lean`,
-  `EquivHarness.lean`, `MipsRun.lean` (one .asm -> JSON; `--bare` = no hosted syscall services; `--reset` = start at the reset vector from `resetState`). `vendor/mars/` is the MARS jar only (source not vendored).
+  `EquivHarness.lean` (the tests/equiv pairs, run and checked against their proofs), `EquivCheck.lean` (the equivalence-check front end), `MipsRun.lean` (one .asm -> JSON; `--bare` = no hosted syscall services; `--reset` = start at the reset vector from `resetState`). `vendor/mars/` is the MARS jar only (source not vendored).
 - This branch is the semantics: code, tests, gate, `README.md` (short; its coverage table is GENERATED), `manuals/` (lookup tool
   `mipsdoc.py`, `fetch.sh`, see its `AGENTS.md`), `scripts/` gate, oracle, trace (`scripts/README.md`).
 - Docs live on the orphan branch `documentation`, mounted as a worktree at `docs/` (gitignored here):
@@ -104,7 +105,8 @@ Details and pitfalls (matcher naming): `docs/PROOF-NOTES.md`, "The comparator ar
 
 ## Running things
 - Run a program: `lake exe MipsRun prog.asm` (JSON out). `lake exe DiffHarness` (needs java). `lake exe EquivHarness`.
-- Build: `lake build Semantics Checked DiffHarness EquivHarness MipsRun`. Check: `lake check`; `lake comparator`.
+- Build: `lake build Semantics Checked DiffHarness EquivHarness MipsRun EquivCheck`.
+- Equivalence check of two programs: `lake exe EquivCheck A.asm B.asm --in a0:i32 --out t9 [--mem-in BASE:WORDS] [--mem-out BASE:BYTES] --prove` (report: Tested / Statistical / Rule coverage / Proved, plus a Lean proof file). Check: `lake check`; `lake comparator`.
 - Traceability: `python3 scripts/trace.py` (writes docs/TRACE.md, needs the docs mount, and the README coverage block), `--check`, `--readme`, `--check-readme`, `--write-readme`, `--out FILE`.
 - Manuals: `python3 manuals/mipsdoc.py insn NAME | section v3 "Cause Register" | search "..." | page v2 177`.
   Texts are not committed; `manuals/fetch.sh` fetches them. See the `mips-manual` skill.
