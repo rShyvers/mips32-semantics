@@ -103,10 +103,23 @@ def corpus : List EquivCase :=
     , note := "x%4 via the Release 6 mod vs a0 - (bias-corrected quotient)*4"
     , spec := modPow2Correct, theorem_ := "Equiv.Examples.mod_pow2_correct_equiv : modPow2Correct.Holds"
     , proof := mod_pow2_correct_equiv }
-  , { name := "mul_loop", basePath := "", variantPath := "", expectEquivalent := true
-    , note := "x*y by repeated addition (a loop) vs the Release 6 mul; programs embedded in Semantics/Equiv/Examples.lean; tested with $a1 in [0,5]; also proved for all inputs: Equiv.Examples.mul_loop_equiv : mulLoopAll.Holds"
+  , { name := "mul_loop", basePath := "tests/equiv/mul_loop.asm"
+    , variantPath := "tests/equiv/mul_direct.asm", expectEquivalent := true
+    , note := "x*y by repeated addition (a loop) vs the Release 6 mul; tested with $a1 in [0,5]; also proved for all inputs: Equiv.Examples.mul_loop_equiv : mulLoopAll.Holds"
     , spec := mulLoopSmall, theorem_ := "Equiv.Examples.mul_loop_small_equiv : mulLoopSmall.Holds"
     , proof := mul_loop_small_equiv }
+  , { name := "abs", basePath := "tests/equiv/abs_branch.asm"
+    , variantPath := "tests/equiv/abs_branchless.asm", expectEquivalent := true
+    , note := "|x| via a branch vs the branchless sign-mask idiom"
+    , spec := absPair, theorem_ := "Equiv.Examples.abs_equiv : absPair.Holds", proof := abs_equiv }
+  , { name := "max", basePath := "tests/equiv/max_branch.asm"
+    , variantPath := "tests/equiv/max_branchless.asm", expectEquivalent := true
+    , note := "signed max via a branch vs the branchless slt/subu/and/xor idiom"
+    , spec := maxPair, theorem_ := "Equiv.Examples.max_equiv : maxPair.Holds", proof := max_equiv }
+  , { name := "sign", basePath := "tests/equiv/sign_branch.asm"
+    , variantPath := "tests/equiv/sign_branchless.asm", expectEquivalent := true
+    , note := "sign(x) via branches vs the branchless sra/srl idiom"
+    , spec := signPair, theorem_ := "Equiv.Examples.sign_equiv : signPair.Holds", proof := sign_equiv }
   , { name := "sub_twos_complement", basePath := "tests/equiv/sub_base.asm"
     , variantPath := "tests/equiv/sub_twos_complement.asm", expectEquivalent := true
     , note := "a0-a1 via subu vs nor+addiu+addu (two's-complement negate-and-add)"

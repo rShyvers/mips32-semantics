@@ -1,6 +1,7 @@
 import Lean.Elab.Tactic
 import Semantics.Equiv.Loader
 import Semantics.Equiv.Loop
+import Semantics.Equiv.ArithNorm
 
 /-!
 # Equiv.Tactic — symbolic execution by evaluation
@@ -194,6 +195,22 @@ macro "equiv_simp" : tactic => `(tactic|
     Equiv.Reg.k0, Equiv.Reg.k1, Equiv.Reg.gp, Equiv.Reg.sp, Equiv.Reg.fp, Equiv.Reg.ra,
     Equiv.inputOf, List.lookup, Option.getD_some, Nat.reduceSub, Nat.reduceShiftRight, BitVec.reduceOfNat, Nat.reduceAdd])
 
+/-- **The arithmetic phase**: signed comparisons as `toNat` facts, the sign mask `x >>s 31` as a case
+split, `and`/`or`/`xor` with 0 and all ones simplified, then `bv_omega` (`ArithNorm.lean`). Fails
+(and changes nothing) if the goal is not closed. -/
+macro "equiv_arith" : tactic => `(tactic| (
+  try simp only [Equiv.ArithNorm.asSigned_nonneg_iff, Equiv.ArithNorm.asSigned_neg_iff,
+    Equiv.ArithNorm.asSigned_lt_iff, Equiv.ArithNorm.asSigned_le_iff, Equiv.ArithNorm.sshiftRight_31,
+    BitVec.toNat_ofNat, Nat.reducePow, Nat.reduceMod, Nat.reduceAdd, Nat.zero_add] at *
+  repeat' split
+  all_goals (try simp only [Equiv.ArithNorm.and_zero, Equiv.ArithNorm.zero_and,
+    Equiv.ArithNorm.and_ones, Equiv.ArithNorm.ones_and, Equiv.ArithNorm.or_zero,
+    Equiv.ArithNorm.zero_or, Equiv.ArithNorm.or_ones, Equiv.ArithNorm.ones_or,
+    Equiv.ArithNorm.xor_zero, Equiv.ArithNorm.zero_xor, Equiv.ArithNorm.xor_ones,
+    Equiv.ArithNorm.ones_xor, Equiv.ArithNorm.xor_xor_cancel, Equiv.ArithNorm.xor_xor_cancel',
+    BitVec.add_zero, BitVec.zero_add, BitVec.sub_zero] at *)
+  all_goals bv_omega))
+
 /-- Close a goal about signed overflow / signed comparisons through `toInt` and `omega`. -/
 macro "equiv_int" : tactic => `(tactic| (
   simp only [_root_.addOverflows, _root_.subOverflows, _root_.asSigned, decide_eq_true_eq,
@@ -213,7 +230,8 @@ macro "equiv_prove" : tactic => `(tactic| (
   equiv_run
   all_goals (try equiv_simp)
   all_goals (try bv_omega)
-  all_goals (try equiv_int)))
+  all_goals (try equiv_int)
+  all_goals (try equiv_arith)))
 
 /-- **Prove `spec.Refuted` from a concrete input** `l` (a list of (register, value) pairs; every
 other register 0): reduce to the abstract runs from those register values (`refuted_of_ends`), run
@@ -256,7 +274,8 @@ macro_rules
       equiv_run
     case' entry => equiv_run
     all_goals (try equiv_simp)
-    all_goals (try bv_omega)))
+    all_goals (try bv_omega)
+    all_goals (try equiv_arith)))
 
 /-- **Prove `spec.Holds` by enumerating one input** (tier 2): the input `r` is declared
 `.unsigned lo hi` in the spec; the claim is split into one claim per value, each proved by symbolic
@@ -277,6 +296,7 @@ macro_rules
         false_implies, implies_true, and_true, Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx ⊢
       equiv_run)
     all_goals (try equiv_simp)
-    all_goals (try bv_omega)))
+    all_goals (try bv_omega)
+    all_goals (try equiv_arith)))
 
 end Equiv

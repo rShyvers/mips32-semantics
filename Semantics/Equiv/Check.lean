@@ -136,6 +136,8 @@ structure Report where
   proved : String
   theorem_ : String
   axioms : String
+  /-- the goals the proof attempt left open (pretty-printed by Lean), if any -/
+  openGoals : List String := []
 
 def showInput (l : List (Reg × W32)) : String :=
   ", ".intercalate (l.map fun (r, v) => s!"${r.val}=0x{v.toHex} ({v.toInt})")
@@ -237,7 +239,12 @@ def leanFile (srcA srcB : String) (spec : EquivSpec) (thm : String) (cex : Optio
   let outs := ", ".intercalate (spec.outputs.map fun r => s!"{r.val}")
   let goal := match cex with
     | none => match proofTactic spec with
-      | some tac => s!"theorem {thm} : spec.Holds := by {tac}"
+      | some tac => s!"theorem {thm} : spec.Holds := by
+  {tac}
+  -- ===== YOUR CLOSING PROOF GOES HERE =====
+  -- If `{tac}` leaves goals (the EquivCheck report lists them under \"Proved\"), they are facts
+  -- about the input values `x r` (and the case hypotheses): close them here, e.g. `all_goals bv_omega`.
+  -- ========================================"
       | none => s!"-- A program loops and no input has a small declared range: supply a loop invariant, e.g.
 -- theorem {thm} : spec.Holds := by
 --   equiv_prove_loop (head := <loop head address>) (inv := fun x R => …) (measure := fun x R => …)
@@ -270,6 +277,11 @@ def Level.text (l : Level) : String :=
     s!"    input {showInput d.input}\n      A: {d.a.describe}\n      B: {d.b.describe}"
   "\n".intercalate (head :: ds)
 
+def goalsText (gs : List String) : String :=
+  if gs.isEmpty then "" else
+    s!"\n    open goals ({gs.length}), what is left to prove:" ++
+      String.join (gs.map fun g => "\n" ++ "\n".intercalate ((g.splitOn "\n").map ("      " ++ ·)))
+
 def Report.text (r : Report) : String :=
   let ins := ", ".intercalate (r.spec.inputs.map fun (reg, t) => s!"${reg.val}: {t.describe}")
   let outs := ", ".intercalate (r.spec.outputs.map fun reg => s!"${reg.val}")
@@ -289,7 +301,7 @@ LEVELS (each with its own scope; none implies another)
   Rule coverage (the exit instruction itself is never executed: the run stops there):
                  A executed {r.coverageA.length} instruction kinds {r.coverageA.reverse}; not executed: {notRun r.programA r.coverageA}
                  B executed {r.coverageB.length} instruction kinds {r.coverageB.reverse}; not executed: {notRun r.programB r.coverageB}
-  Proved: {r.theorem_}: {r.proved}{if r.axioms.isEmpty then "" else "\n    axioms: " ++ r.axioms}
+  Proved: {r.theorem_}: {r.proved}{if r.axioms.isEmpty then "" else "\n    axioms: " ++ r.axioms}{goalsText r.openGoals}
 "
 
 def Difference.json (d : Difference) : Json :=
@@ -320,7 +332,8 @@ def Report.json (r : Report) : Json :=
       ("A_not_executed", Json.arr ((r.programA.filter (!r.coverageA.contains ·)).map Json.str).toArray),
       ("B_not_executed", Json.arr ((r.programB.filter (!r.coverageB.contains ·)).map Json.str).toArray)]),
     ("proved", Json.mkObj [("theorem", Json.str r.theorem_), ("status", Json.str r.proved),
-      ("axioms", Json.str r.axioms)])]
+      ("axioms", Json.str r.axioms),
+      ("open_goals", Json.arr (r.openGoals.map Json.str).toArray)])]
 
 /-- Test a spec (Tested + Statistical + coverage); the Proved level is filled by the caller. -/
 def check (spec : EquivSpec) (nameA nameB : String) (nRandom : Nat) (seed : UInt64) : Report :=
@@ -378,7 +391,9 @@ def usage : String :=
   "usage: lake exe EquivCheck A.asm B.asm --in REG:TYPE [--in ...] --out REG [--out ...]
          [--n N] [--seed S] [--fuel F] [--emit FILE.lean] [--prove] [--json FILE]
   TYPE: i32 (any word) | i32[lo,hi] (signed range) | u32[lo,hi] (unsigned range) | nz (non-zero)
-  --prove writes the Lean file (default EquivCheckProof.lean) and checks it with `lake env lean`."
+  --prove writes the Lean file (default EquivCheckProof.lean) and checks it with `lake env lean`.
+  --help prints this text.
+  Exit code: 0 no difference found, 1 a difference found, 2 usage or assembly error."
 
 structure Opts where
   files : List String := []
@@ -417,22 +432,48 @@ def parseArgs : List String → Opts → Except String Opts
   | a :: rest, o =>
     if a.startsWith "--" then .error s!"unknown option {a}" else parseArgs rest { o with files := o.files ++ [a] }
 
-/-- Check the emitted Lean file with `lake env lean`; the status line and the `#print axioms` output. -/
-def runLean (file thm : String) : IO (String × String) := do
+/-- The goals of the `unsolved goals` errors in Lean's output, one string per goal. -/
+def openGoalsOf (text : String) : List String := Id.run do
+  let mut goals : List String := []
+  let mut cur : List String := []
+  let mut inside := false
+  for l in text.splitOn "\n" do
+    if (l.splitOn "error: unsolved goals").length > 1 then
+      if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
+      cur := []; inside := true
+    else if inside then
+      if (l.splitOn ": error").length > 1 || (l.splitOn ": warning").length > 1 ||
+          (l.splitOn "depends on axioms").length > 1 then
+        if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
+        cur := []; inside := false
+      else if l.trimAscii.isEmpty then
+        if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
+        cur := []
+      else cur := cur ++ [l]
+  if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
+  return goals
+
+/-- Check the emitted Lean file with `lake env lean`: the status line, the `#print axioms` output and
+the goals left open. -/
+def runLean (file thm : String) : IO (String × String × List String) := do
   let out ← IO.Process.output { cmd := "lake", args := #["env", "lean", file] }
   let text := out.stdout ++ out.stderr
   let axLine := ((text.splitOn "\n").find? (fun l => (l.splitOn "depends on axioms").length > 1)).getD ""
   let errs := (text.splitOn "\n").filter (fun l => (l.splitOn "error").length > 1)
   let okAxioms := axLine.length > 0 && (axLine.splitOn "sorryAx").length == 1
+  let goals := openGoalsOf text
   if out.exitCode == 0 && errs.isEmpty && okAxioms then
-    pure (s!"checked by `lake env lean {file}`: no error", axLine.trimAscii.toString)
-  else if (text.splitOn "unsolved goals").length > 1 then
-    pure (s!"NOT proved: `{thm}` left goals open (arithmetic the tactic could not close); see `lake env lean {file}`", axLine.trimAscii.toString)
+    pure (s!"checked by `lake env lean {file}`: no error", axLine.trimAscii.toString, [])
+  else if !goals.isEmpty then
+    pure (s!"NOT proved: `{thm}` left {goals.length} goal(s) open (listed below); close them at the marked place in {file}",
+      axLine.trimAscii.toString, goals)
   else
     pure (s!"NOT proved: `lake env lean {file}` failed (exit {out.exitCode}): " ++
-      ((errs.take 3).foldl (· ++ " | " ++ ·) ""), axLine.trimAscii.toString)
+      ((errs.take 3).foldl (· ++ " | " ++ ·) ""), axLine.trimAscii.toString, [])
 
 def cli (args : List String) : IO UInt32 := do
+  if args.contains "--help" || args.contains "-h" then
+    IO.println usage; return 0
   match parseArgs args {} with
   | .error e => IO.eprintln s!"{e}\n{usage}"; pure 2
   | .ok o =>
@@ -459,8 +500,8 @@ def cli (args : List String) : IO UInt32 := do
           if cex.isNone && (proofTactic spec).isNone then
             r := { r with proved := "not attempted: a program loops and no input has a small declared range; a loop needs an invariant (`equiv_prove_loop`, see the template in " ++ file ++ ")" }
           else
-            let (st, ax) ← runLean file thm
-            r := { r with proved := st, axioms := ax }
+            let (st, ax, gs) ← runLean file thm
+            r := { r with proved := st, axioms := ax, openGoals := gs }
         IO.println r.text
         if let some j := o.json then IO.FS.writeFile j (r.json.pretty ++ "\n")
         pure (if cex.isSome then 1 else 0)

@@ -276,7 +276,7 @@ step_forbidden() {
 
 step_build() {
   local log=$1
-  lake build Semantics Checked DiffHarness EquivHarness MipsRun
+  lake build Semantics Checked DiffHarness EquivHarness MipsRun EquivCheck
   local rc=$?
   [ $rc -eq 0 ] || { NOTE="lake build exit $rc"; return 1; }
   # Compiler warnings from project files (lake prints "warning: PATH:L:C: msg").

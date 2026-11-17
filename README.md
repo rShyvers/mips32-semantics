@@ -77,11 +77,13 @@ def mulConst5 : EquivSpec where
 theorem mul_const5_equiv : mulConst5.Holds := by equiv_prove
 ```
 
-`Semantics/Equiv/Examples.lean` proves the five correct `tests/equiv` pairs for all inputs and refutes
-the two deliberately wrong ones with a concrete input; `EquivHarness` tests the same pairs. Tactics:
+`Semantics/Equiv/Examples.lean` proves the correct `tests/equiv` pairs for all inputs (including
+branch vs branchless `abs`, `max` and `sign`, and a multiplication loop) and refutes the two
+deliberately wrong ones with a concrete input; `EquivHarness` tests the same pairs. Tactics:
 `equiv_prove` (straight-line code and forward branches), `equiv_refute [(reg, value)]`,
 `equiv_prove_enum r lo hi` (an input with a small declared range), `equiv_prove_loop` (a loop, with a
-user-supplied invariant and measure).
+user-supplied invariant and measure). Their last phase, `equiv_arith`, turns signed comparisons and
+sign masks into `toNat` facts for `bv_omega`; a goal that is still open is shown to the user.
 
 ### Check two functions for equivalence
 
@@ -93,7 +95,8 @@ lake exe EquivCheck A.asm B.asm --in a0:i32 --out t9 --prove --json report.json
 The report keeps its levels apart: Tested (edge values), Statistical (random inputs, seed), Rule coverage
 (instructions executed), Proved (the Lean file it writes, `equiv_prove` or `equiv_refute` with the first
 difference, checked with `lake env lean` under `--prove`, with its `#print axioms`). Each difference is
-listed with its input and both outcomes.
+listed with its input and both outcomes; goals a proof attempt leaves open are printed under Proved
+(and in the JSON), and the Lean file marks where to close them. `--help` lists the options.
 
 ## Instruction coverage
 

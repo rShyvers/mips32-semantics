@@ -137,5 +137,6 @@ import Semantics.Equiv.Loop
 import Semantics.Equiv.Source
 import Semantics.Equiv.Tactic
 import Semantics.Equiv.Arith
+import Semantics.Equiv.ArithNorm
 import Semantics.Equiv.Examples
 import Semantics.Equiv.Check

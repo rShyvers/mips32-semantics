@@ -432,14 +432,12 @@ Proof: `equiv_refute` (symbolic execution on that input, checked by the kernel).
 theorem mod_pow2_buggy_refuted : modPow2Buggy.Refuted := by equiv_refute [(a0, 0xFFFFFFFF)]
 
 
-/-! ## A loop: multiplication by repeated addition
+/-! ## A loop: multiplication by repeated addition -/
 
-The two programs below are not in `tests/equiv` (that directory is outside this change); their text is
-here, and `EquivHarness` runs this embedded text. -/
-
-/-- Multiplication by repeated addition: `$t9 = $a0 * $a1` (mod 2^32), adding `$a0` `$a1` times
-(`$a1` read as unsigned, so up to 2^32 - 1 iterations). -/
-def mulLoop : Source := asm! r#".text
+/-- `tests/equiv/mul_loop.asm`, verbatim. -/
+def mulLoop : Source := asm! r#"# mul_loop.asm — $t9 = $a0 * $a1 (mod 2^32) by repeated addition: add $a0 to $t9, $a1 times
+# ($a1 read as unsigned, so up to 2^32 - 1 iterations). Equivalent to mul_direct.asm.
+.text
 main:
     addu  $t9, $zero, $zero      # t9 = 0
     addu  $t0, $a1, $zero        # t0 = a1, the counter
@@ -455,8 +453,10 @@ done:
     syscall
 "#
 
-/-- The same product with the Release 6 `mul`. -/
-def mulDirect : Source := asm! r#".text
+/-- `tests/equiv/mul_direct.asm`, verbatim. -/
+def mulDirect : Source := asm! r#"# mul_direct.asm — $t9 = $a0 * $a1 (mod 2^32) with the Release 6 MUL (MD00086 Vol II-A Rev 6.06,
+# MUL MUH MULU MUHU, p.300-301).
+.text
 main:
     mul   $t9, $a0, $a1
     li    $v0, 10
@@ -516,5 +516,177 @@ values of `$a1` (tier 2; no invariant, every run is unrolled). The claim is `Hol
 whose input type for `$a1` is `.unsigned 0 5`. -/
 theorem mul_loop_small_equiv : mulLoopSmall.Holds := by
   equiv_prove_enum a1 0 5
+
+/-! ## Branch vs branchless idioms (proved by plain `equiv_prove`, arithmetic phase `equiv_arith`) -/
+
+/-- `tests/equiv/abs_branch.asm`, verbatim. -/
+def absBranch : Source := asm! r#"# abs_branch.asm — $t9 = |$a0| (wrapping: |INT_MIN| = INT_MIN), with a branch.
+.text
+main:
+    addu  $t9, $a0, $zero
+    bgez  $a0, done
+    sll   $zero, $zero, 0
+    subu  $t9, $zero, $a0
+done:
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/abs_branchless.asm`, verbatim. -/
+def absBranchless : Source := asm! r#"# abs_branchless.asm — $t9 = |$a0| without a branch: m = a0 >> 31 (all ones if negative),
+# (a0 ^ m) - m.
+.text
+main:
+    sra   $t0, $a0, 31
+    xor   $t1, $a0, $t0
+    subu  $t9, $t1, $t0
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/max_branch.asm`, verbatim. -/
+def maxBranch : Source := asm! r#"# max_branch.asm — $t9 = max($a0, $a1) (signed), with a branch.
+.text
+main:
+    addu  $t9, $a0, $zero
+    slt   $t0, $a0, $a1
+    beq   $t0, $zero, done
+    sll   $zero, $zero, 0
+    addu  $t9, $a1, $zero
+done:
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/max_branchless.asm`, verbatim. -/
+def maxBranchless : Source := asm! r#"# max_branchless.asm — $t9 = max($a0, $a1) (signed) without a branch:
+# c = (a0 < a1); m = 0 - c (all ones if a0 < a1); t9 = a0 ^ ((a0 ^ a1) & m).
+.text
+main:
+    slt   $t0, $a0, $a1
+    subu  $t1, $zero, $t0
+    xor   $t2, $a0, $a1
+    and   $t2, $t2, $t1
+    xor   $t9, $a0, $t2
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/sign_branch.asm`, verbatim. -/
+def signBranch : Source := asm! r#"# sign_branch.asm — $t9 = sign($a0): -1, 0 or 1, with branches.
+.text
+main:
+    addiu $t9, $zero, 0
+    beq   $a0, $zero, done
+    sll   $zero, $zero, 0
+    addiu $t9, $zero, 1
+    bgez  $a0, done
+    sll   $zero, $zero, 0
+    addiu $t9, $zero, -1
+done:
+    li    $v0, 10
+    syscall
+"#
+
+/-- `tests/equiv/sign_branchless.asm`, verbatim. -/
+def signBranchless : Source := asm! r#"# sign_branchless.asm — $t9 = sign($a0) without a branch: (a0 >> 31) | (-a0 >>> 31)
+# (arithmetic shift gives -1 for negative; the logical shift of -a0 gives 1 for positive).
+.text
+main:
+    sra   $t0, $a0, 31
+    subu  $t1, $zero, $a0
+    srl   $t1, $t1, 31
+    or    $t9, $t0, $t1
+    li    $v0, 10
+    syscall
+"#
+
+/-- `abs_branch.asm` vs `abs_branchless.asm`: |x| (wrapping): a branch vs `(x ^ m) - m` with the sign mask `m = x >> 31`. -/
+def absPair : EquivSpec where
+  progA := absBranch
+  progB := absBranchless
+  inputs := [(a0, .any)]
+  outputs := [t9]
+
+/-- **|x| (wrapping): a branch vs `(x ^ m) - m` with the sign mask `m = x >> 31`: equivalent for every input.**
+
+```
+abs_branch.asm               abs_branchless.asm
+main:                        main:
+    addu  $t9, $a0, $zero        sra   $t0, $a0, 31
+    bgez  $a0, done              xor   $t1, $a0, $t0
+    sll   $zero, $zero, 0        subu  $t9, $t1, $t0
+    subu  $t9, $zero, $a0        li    $v0, 10
+done:                            syscall
+    li    $v0, 10
+    syscall
+```
+
+**Claim** (`EquivSpec.Holds`, unfolded): for every input `$a0`, from any two states with the
+programs loaded that hold that input, both runs end with the same outcome (both exit with the same
+`$t9`). Proof: `equiv_prove`, with no lemma specific to the pair: the symbolic runs split on the
+branch condition, and the arithmetic phase (`equiv_arith`) turns the sign mask and the comparison
+into `toNat` facts for `bv_omega`. -/
+theorem abs_equiv : absPair.Holds := by equiv_prove
+
+/-- `max_branch.asm` vs `max_branchless.asm`: signed max: a branch vs `a ^ ((a ^ b) & -(a < b))`. -/
+def maxPair : EquivSpec where
+  progA := maxBranch
+  progB := maxBranchless
+  inputs := [(a0, .any), (a1, .any)]
+  outputs := [t9]
+
+/-- **signed max: a branch vs `a ^ ((a ^ b) & -(a < b))`: equivalent for every input.**
+
+```
+max_branch.asm                max_branchless.asm
+main:                         main:
+    addu  $t9, $a0, $zero         slt   $t0, $a0, $a1
+    slt   $t0, $a0, $a1           subu  $t1, $zero, $t0
+    beq   $t0, $zero, done        xor   $t2, $a0, $a1
+    sll   $zero, $zero, 0         and   $t2, $t2, $t1
+    addu  $t9, $a1, $zero         xor   $t9, $a0, $t2
+done:                             li    $v0, 10
+    li    $v0, 10                 syscall
+    syscall
+```
+
+**Claim** (`EquivSpec.Holds`, unfolded): for every input `$a0`, `$a1`, from any two states with the
+programs loaded that hold that input, both runs end with the same outcome (both exit with the same
+`$t9`). Proof: `equiv_prove`, with no lemma specific to the pair: the symbolic runs split on the
+branch condition, and the arithmetic phase (`equiv_arith`) turns the sign mask and the comparison
+into `toNat` facts for `bv_omega`. -/
+theorem max_equiv : maxPair.Holds := by equiv_prove
+
+/-- `sign_branch.asm` vs `sign_branchless.asm`: sign(x) in {-1, 0, 1}: branches vs `(x >> 31) | ((-x) >>> 31)`. -/
+def signPair : EquivSpec where
+  progA := signBranch
+  progB := signBranchless
+  inputs := [(a0, .any)]
+  outputs := [t9]
+
+/-- **sign(x) in {-1, 0, 1}: branches vs `(x >> 31) | ((-x) >>> 31)`: equivalent for every input.**
+
+```
+sign_branch.asm               sign_branchless.asm
+main:                         main:
+    addiu $t9, $zero, 0           sra   $t0, $a0, 31
+    beq   $a0, $zero, done        subu  $t1, $zero, $a0
+    sll   $zero, $zero, 0         srl   $t1, $t1, 31
+    addiu $t9, $zero, 1           or    $t9, $t0, $t1
+    bgez  $a0, done               li    $v0, 10
+    sll   $zero, $zero, 0         syscall
+    addiu $t9, $zero, -1
+done:
+    li    $v0, 10
+    syscall
+```
+
+**Claim** (`EquivSpec.Holds`, unfolded): for every input `$a0`, from any two states with the
+programs loaded that hold that input, both runs end with the same outcome (both exit with the same
+`$t9`). Proof: `equiv_prove`, with no lemma specific to the pair: the symbolic runs split on the
+branch condition, and the arithmetic phase (`equiv_arith`) turns the sign mask and the comparison
+into `toNat` facts for `bv_omega`. -/
+theorem sign_equiv : signPair.Holds := by equiv_prove
 
 end Equiv.Examples
