@@ -58,12 +58,22 @@ def branchTarget (pc : W32) : Instruction → Option W32
   | .beq _ _ off | .bne _ _ off | .blez _ off | .bgtz _ off | .bltz _ off | .bgez _ off =>
     some (pc + 4#32 + (signExt16 off <<< 2))
   | .j t => some (((pc + 4#32) &&& 0xf0000000#32) ||| ((t &&& 0x3FFFFFF#32) <<< 2))
+  -- the Release 6 compact branches (no delay slot), as in `ctlOp`
+  | .bc off => some (pc + 4#32 + (signExt26 off <<< 2))
+  | .beqc _ _ off | .bnec _ _ off | .bltc _ _ off | .bgec _ _ off | .bltuc _ _ off | .bgeuc _ _ off
+  | .blezc _ off | .bgezc _ off | .bgtzc _ off | .bltzc _ off =>
+    some (pc + 4#32 + (signExt16 off <<< 2))
+  | .beqzc _ off | .bnezc _ off => some (pc + 4#32 + (signExt21 off <<< 2))
   | _ => none
 
 /-- The registers an instruction compares (a conditional branch, `slt*`). -/
 def guardRegsOf : Instruction → List Reg
   | .beq rs rt _ | .bne rs rt _ | .slt rs rt _ | .sltu rs rt _ => [regIdx rs, regIdx rt]
   | .blez rs _ | .bgtz rs _ | .bltz rs _ | .bgez rs _ | .slti rs _ _ | .sltiu rs _ _ => [regIdx rs]
+  | .beqc rs rt _ | .bnec rs rt _ | .bltc rs rt _ | .bgec rs rt _ | .bltuc rs rt _ | .bgeuc rs rt _ =>
+    [regIdx rs, regIdx rt]
+  | .blezc rt _ | .bgezc rt _ | .bgtzc rt _ | .bltzc rt _ => [regIdx rt]
+  | .beqzc rs _ | .bnezc rs _ => [regIdx rs]
   | _ => []
 
 /-- The loops of a program: one per distinct head (the target `t ≤ pc` of a branch or jump at `pc`). -/

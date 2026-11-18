@@ -294,6 +294,13 @@ def simpleOp (R : Reg → W32) : Instruction → Option Effect
   | .ori rs rt imm => some (.write (regIdx rt) (R (regIdx rs) ||| zeroExt16 imm))
   | .xori rs rt imm => some (.write (regIdx rt) (R (regIdx rs) ^^^ zeroExt16 imm))
   | .aui rs rt imm => some (.write (regIdx rt) (R (regIdx rs) + (zeroExt16 imm <<< 16)))
+  | .lsa rs rt rd sa =>
+    some (.write (regIdx rd) ((R (regIdx rs) <<< ((sa &&& 3#32).toNat + 1)) + R (regIdx rt)))
+  | .rotr rd rt sa => some (.write (regIdx rd) ((R (regIdx rt)).rotateRight (sa.toNat % 32)))
+  | .seb rd rt => some (.write (regIdx rd) (signExtLowByte (R (regIdx rt))))
+  | .seh rd rt => some (.write (regIdx rd) (signExt16 (R (regIdx rt))))
+  | .clz rs rd => some (.write (regIdx rd) (BitVec.ofNat 32 (countLeadingZeros (R (regIdx rs)))))
+  | .bitswap rd rt => some (.write (regIdx rd) (bitswapWord (R (regIdx rt))))
   | .syscall _ => some (.trap excCodeSys)
   | .break _ => some (.trap excCodeBp)
   | _ => none

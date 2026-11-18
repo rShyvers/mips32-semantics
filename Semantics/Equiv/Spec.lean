@@ -251,5 +251,97 @@ theorem holds_of_ends (spec : EquivSpec) (hvA : spec.progA.code.valid = true)
   obtain ⟨tB, eB, hfB, hPB, hobsB⟩ := Ends.sound hvB hPA hB.frame (abs_start hB hiB.1)
   exact ⟨tA, tB, hfA, hfB, by rw [hobsA, hobsB]; exact hPB⟩
 
+
+/-! ## Strict observation: the whole register file except declared scratch -/
+
+/-- The registers a strict check adds: every register but `$zero` and the declared `scratch`. -/
+def strictRegs (scratch : List Reg) : List Reg :=
+  (List.finRange 32).filter fun j => j != 0 && !scratch.contains j
+
+/-- **The strict version of a check**: every register but `$zero` and `scratch` is also an input
+(any word, the same value in both runs) and an output. `EquivCheck` gets it from the flags
+`--in r:i32 --out r` for each such register. -/
+def strict (spec : EquivSpec) (scratch : List Reg) : EquivSpec :=
+  { spec with
+    inputs := spec.inputs ++ (strictRegs scratch).map fun j => (j, InputType.any)
+    outputs := spec.outputs ++ strictRegs scratch }
+
+/-- **What a strict check proves.** For every admissible input and all start states with A and B
+loaded, holding the input, and agreeing on every register that is not scratch: both runs finish,
+their outcomes agree as in `Holds`, and every register that is neither `$zero` nor scratch is
+observed equal (`observe [j] []`: equal values at a normal exit; at an exception only the `ExcCode`
+is compared, so a register that differs at the exception is NOT excluded). -/
+def StrictHolds (spec : EquivSpec) (scratch : List Reg) : Prop :=
+  ∀ (x : Reg → W32) (xm : W32 → W32), spec.Admissible x xm →
+  ∀ sA sB : State, Loaded spec.progA.code sA → Loaded spec.progB.code sB →
+    spec.HoldsInput x xm sA → spec.HoldsInput x xm sB →
+    (∀ j : Reg, j ∉ scratch → readReg sA j = readReg sB j) →
+    ∃ tA tB, Finishes spec.progA.code.exit sA tA ∧ Finishes spec.progB.code.exit sB tB ∧
+      observe spec.outputs spec.memOut tA = observe spec.outputs spec.memOut tB ∧
+      ∀ j : Reg, j ≠ 0 → j ∉ scratch → observe [j] [] tA = observe [j] [] tB
+
+/-- Equal observations on more outputs give equal observations on fewer, with the same memory
+regions or none. -/
+theorem observe_mono {o1 o2 : List Reg} {m1 m2 : List (W32 × Nat)} {tA tB : State}
+    (ho : ∀ j ∈ o1, j ∈ o2) (hm : m1 = m2 ∨ m1 = [])
+    (h : observe o2 m2 tA = observe o2 m2 tB) : observe o1 m1 tA = observe o1 m1 tB := by
+  unfold observe at h ⊢
+  split <;> split <;> rename_i hA hB
+  · simp only [hA, hB, ↓reduceIte, Outcome.exit.injEq] at h
+    obtain ⟨hr, hmem⟩ := h
+    rw [List.map_inj_left] at hr
+    have e1 : List.map (readReg tA) o1 = List.map (readReg tB) o1 :=
+      List.map_inj_left.2 fun j hj => hr j (ho j hj)
+    rw [e1]
+    rcases hm with rfl | rfl
+    · rw [hmem]
+    · rfl
+  · simp only [hA, hB, ↓reduceIte, reduceCtorEq] at h
+  · simp only [hA, hB, ↓reduceIte, reduceCtorEq] at h
+  · simp only [hA, hB, ↓reduceIte] at h
+    exact h
+
+theorem mem_strictRegs {scratch : List Reg} {j : Reg} (h0 : j ≠ 0) (hs : j ∉ scratch) :
+    j ∈ strictRegs scratch := by
+  unfold strictRegs
+  simp only [List.mem_filter, List.mem_finRange, true_and, Bool.and_eq_true, bne_iff_ne, ne_eq,
+    Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not]
+  exact ⟨h0, hs⟩
+
+/-- **The strict check is sound**: proving `Holds` of the strict spec (what `EquivCheck` proves when
+given the strict flags) gives `StrictHolds`. -/
+theorem strictHolds_of_holds {spec : EquivSpec} {scratch : List Reg}
+    (h : (spec.strict scratch).Holds) : spec.StrictHolds scratch := by
+  intro x xm hx sA sB hA hB hiA hiB hsame
+  -- the strict input: every register as it is in `sA`
+  let x' : Reg → W32 := readReg sA
+  have hx' : (spec.strict scratch).Admissible x' xm := by
+    refine ⟨fun p hp => ?_, hx.2⟩
+    simp only [strict, List.mem_append, List.mem_map] at hp
+    rcases hp with hp | ⟨j, _, rfl⟩
+    · show p.2.admits (readReg sA p.1) = true
+      rw [hiA.1 p hp]; exact hx.1 p hp
+    · rfl
+  have hin : ∀ s : State, spec.HoldsInput x xm s → (∀ j : Reg, j ∉ scratch → readReg s j = x' j) →
+      (spec.strict scratch).HoldsInput x' xm s := by
+    intro s hs hsj
+    refine ⟨fun p hp => ?_, hs.2.1, hs.2.2⟩
+    simp only [strict, List.mem_append, List.mem_map] at hp
+    rcases hp with hp | ⟨j, hj, rfl⟩
+    · show readReg s p.1 = readReg sA p.1
+      rw [hs.1 p hp, hiA.1 p hp]
+    · apply hsj
+      unfold strictRegs at hj
+      simp only [List.mem_filter, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+        decide_eq_false_iff_not] at hj
+      exact hj.2.2
+  obtain ⟨tA, tB, hfA, hfB, hobs⟩ := h x' xm hx' sA sB hA hB (hin sA hiA fun _ _ => rfl)
+    (hin sB hiB fun j hj => (hsame j hj).symm)
+  refine ⟨tA, tB, hfA, hfB, observe_mono (fun j hj => List.mem_append_left _ hj) (Or.inl rfl) hobs,
+    fun j h0 hs => observe_mono (fun k hk => ?_) (Or.inr rfl) hobs⟩
+  simp only [List.mem_singleton] at hk
+  subst hk
+  exact List.mem_append_right _ (mem_strictRegs h0 hs)
+
 end EquivSpec
 end Equiv
