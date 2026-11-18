@@ -123,7 +123,8 @@ import Semantics.Tests.ManualTests
 -- `Manual.modelImpl_valid` (RECIP/RSQRT accuracy from the proved core)
 import Semantics.Refine.ImplValid
 -- Program equivalence on `step` (Semantics/Equiv): the framework, its tactics, and the tests/equiv
--- pairs proved for all inputs or refuted; `Check` is the engine of `lake exe EquivCheck`.
+-- pairs proved for all inputs or refuted; `Check`/`Infer`/`Cli` are the engine of `lake exe EquivCheck`
+-- (`Infer`: loop invariants guessed from runs, untrusted); `LibraryExample`: the API in a few lines.
 import Semantics.Equiv.Mem
 import Semantics.Equiv.Basic
 import Semantics.Equiv.Spec
@@ -135,3 +136,6 @@ import Semantics.Equiv.Arith
 import Semantics.Equiv.ArithNorm
 import Semantics.Equiv.Examples
 import Semantics.Equiv.Check
+import Semantics.Equiv.Infer
+import Semantics.Equiv.Cli
+import Semantics.Equiv.LibraryExample

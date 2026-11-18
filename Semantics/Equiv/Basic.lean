@@ -28,8 +28,9 @@ engine every equivalence proof goes through.
   and a physical-memory function (`Mem.lean`) with the mode bits that fix the translation, for the
   instructions the executor knows: the integer ALU, `add`/`sub` with their overflow trap, `syscall`,
   `break`, the loads and stores `lb lbu lh lhu lw sb sh sw` (Address Error when misaligned or not
-  accessible; a store that would overwrite the program's own words is not handled), the delay-slot
-  branches and `j`. `Ends.sound` is the
+  accessible; a store that would overwrite the program's own words is not handled), and the control
+  transfers of `ctlOp`: the delay-slot branches, `j`, `jal`, `jalr`/`jr`, `nal`, `bal`, the compact
+  branches and jumps (not the `b*zalc`). `Ends.sound` is the
   single soundness theorem: if the abstract run from an abstraction of `s` ends in some `e`, then
   `step` from `s` ends (`Finishes`) in a state whose outcome is the one `e` describes. Symbolic
   execution of a concrete program is evaluation of `astep` (`Tactic.lean`).
@@ -316,6 +317,63 @@ def branchOp (pc : W32) (R : Reg → W32) : Instruction → Option W32
     some (((pc + 4#32) &&& 0xf0000000#32) ||| ((target &&& 0x3FFFFFF#32) <<< 2))
   | _ => none
 
+/-- **A control transfer** outside a delay slot: the next `pc`, the pending target (the delay slot's
+or the forbidden slot's transfer), and the link register write, if any. -/
+structure Ctl where
+  pc : W32
+  pb : Option W32
+  link : Option (Reg × W32) := none
+
+/-- **The control transfers** the executor knows, as in `Semantics/Exec/Branch.lean` and
+`Jump.lean`: the delay-slot branches, `j`, the linking jumps `jal`, `jalr`/`jalr.hb` (`jr` is `jalr`
+with `rd = 0`), `nal`, `bal`, the compact branches without a link condition (`bc`, `balc`, `beqc` …
+`bnezc`, `bovc`, `bnvc`) and the compact jumps `jic`, `jialc`. A register jump's target is the
+register's value: when it is not a known address the next step is stuck (no instruction there). Not
+handled: the compact branches that link and then compare (`b*zalc`). -/
+def ctlOp (pc : W32) (R : Reg → W32) : Instruction → Option Ctl
+  | .jal target => some ⟨pc + 4#32,
+      some (((pc + 4#32) &&& 0xf0000000#32) ||| ((target &&& 0x3FFFFFF#32) <<< 2)), some (31, pc + 4#32 + 4#32)⟩
+  | .jalr rs rd => some ⟨pc + 4#32, some (R (regIdx rs)), some (regIdx rd, pc + 4#32 + 4#32)⟩
+  | .jalrHb rs rd => some ⟨pc + 4#32, some (R (regIdx rs)), some (regIdx rd, pc + 4#32 + 4#32)⟩
+  | .nal _ => some ⟨pc + 4#32, some (pc + 8#32), some (31, pc + 8#32)⟩
+  | .bal imm => some ⟨pc + 4#32, some (pc + 4#32 + (signExt16 imm <<< 2)), some (31, pc + 4#32 + 4#32)⟩
+  | .bc off => some ⟨pc + 4#32 + (signExt26 off <<< 2), none, none⟩
+  | .balc off => some ⟨pc + 4#32 + (signExt26 off <<< 2), none, some (31, pc + 4#32)⟩
+  | .jic rt off => some ⟨R (regIdx rt) + signExt16 off, none, none⟩
+  | .jialc rt off => some ⟨R (regIdx rt) + signExt16 off, none, some (31, pc + 4#32)⟩
+  | .beqc rs rt off => compact pc (R (regIdx rs) == R (regIdx rt)) (signExt16 off <<< 2)
+  | .bnec rs rt off => compact pc (R (regIdx rs) != R (regIdx rt)) (signExt16 off <<< 2)
+  | .bltc rs rt off =>
+    compact pc (decide (asSigned (R (regIdx rs)) < asSigned (R (regIdx rt)))) (signExt16 off <<< 2)
+  | .bgec rs rt off =>
+    compact pc (decide (asSigned (R (regIdx rt)) ≤ asSigned (R (regIdx rs)))) (signExt16 off <<< 2)
+  | .bltuc rs rt off => compact pc (BitVec.ult (R (regIdx rs)) (R (regIdx rt))) (signExt16 off <<< 2)
+  | .bgeuc rs rt off => compact pc (!BitVec.ult (R (regIdx rs)) (R (regIdx rt))) (signExt16 off <<< 2)
+  | .blezc rt off => compact pc (decide (asSigned (R (regIdx rt)) ≤ 0)) (signExt16 off <<< 2)
+  | .bgezc rt off => compact pc (decide (0 ≤ asSigned (R (regIdx rt)))) (signExt16 off <<< 2)
+  | .bgtzc rt off => compact pc (decide (0 < asSigned (R (regIdx rt)))) (signExt16 off <<< 2)
+  | .bltzc rt off => compact pc (decide (asSigned (R (regIdx rt)) < 0)) (signExt16 off <<< 2)
+  | .beqzc rs off => compact pc (R (regIdx rs) == 0#32) (signExt21 off <<< 2)
+  | .bnezc rs off => compact pc (R (regIdx rs) != 0#32) (signExt21 off <<< 2)
+  | .bovc rs rt off => compact pc
+      (addOverflows (asSigned (R (regIdx rs))) (asSigned (R (regIdx rt)))
+        (asSigned (R (regIdx rs) + R (regIdx rt)))) (signExt16 off <<< 2)
+  | .bnvc rs rt off => compact pc
+      (!addOverflows (asSigned (R (regIdx rs))) (asSigned (R (regIdx rt)))
+        (asSigned (R (regIdx rs) + R (regIdx rt)))) (signExt16 off <<< 2)
+  | i => (branchOp pc R i).map fun t => ⟨pc + 4#32, some t, none⟩
+where
+  /-- A conditional compact branch: taken, `pc` is the target at once; not taken, the next
+  instruction is in the forbidden slot (`pending := pc + 8`, `Exec/Branch.lean`). -/
+  compact (pc : W32) (c : Bool) (o : W32) : Option Ctl :=
+    some (if c then ⟨pc + 4#32 + o, none, none⟩ else ⟨pc + 4#32, some (pc + 8#32), none⟩)
+
+/-- The state after a control transfer. -/
+def Ctl.apply (s : State) (c : Ctl) : State :=
+  match c.link with
+  | none => { s with pc := c.pc, pendingBranch := c.pb }
+  | some (r, v) => { writeReg s r v with pc := c.pc, pendingBranch := c.pb }
+
 /-- A store at physical `pa` of `n` bytes does not touch the program's words. -/
 def storeSafe (c : Code) (km erl : Bool) (pa : W32) (n : Nat) : Bool :=
   (List.range c.words.length).all fun k =>
@@ -380,9 +438,10 @@ inductive AStep where
   | stuck
 
 /-- **One abstract step**: the instruction at `pc`. A register write advances (to the pending
-target, in a delay slot); a trap ends the run; a branch outside a delay slot records where control
-goes. `stuck`: no instruction there, an instruction the executor does not know, or a branch in a
-delay slot. -/
+target, in a delay slot); a trap ends the run; a control transfer outside a delay slot moves `pc`,
+records the pending target and writes its link register (`ctlOp`). `stuck`: no instruction there
+(e.g. a register jump to an address outside the program), an instruction the executor does not know,
+or a control transfer in a delay slot. -/
 def astep (c : Code) (a : AState) : AStep :=
   match c.instrAt a.pc with
   | none => .stuck
@@ -404,8 +463,9 @@ def astep (c : Code) (a : AState) : AStep :=
     | none =>
       match a.pb with
       | none =>
-        match branchOp a.pc a.regs i with
-        | some t => .next ⟨a.pc + 4#32, some t, a.regs, a.mem, a.km, a.erl⟩
+        match ctlOp a.pc a.regs i with
+        | some ⟨pc', pb', none⟩ => .next ⟨pc', pb', a.regs, a.mem, a.km, a.erl⟩
+        | some ⟨pc', pb', some (r, v)⟩ => .next ⟨pc', pb', wr a.regs r v, a.mem, a.km, a.erl⟩
         | none => .stuck
       | some _ => .stuck
 
@@ -512,6 +572,21 @@ theorem execInstr_branch (s : State) (i : Instruction) (t : W32) (hpb : s.pendin
     rw [execInstr_eq_body s _ (Or.inr hpb) (Or.inl rfl) (Or.inl rfl)]
     exec_unfold
     all_goals first | rfl | (split <;> simp_all)
+
+-- one proof script for every control transfer: in some arms the case hypothesis is not needed
+set_option linter.unusedSimpArgs false in
+/-- The control-transfer arm of `execInstr`, outside a delay slot. -/
+theorem execInstr_ctl (s : State) (i : Instruction) (c : Ctl) (hpb : s.pendingBranch = none)
+    (h : ctlOp s.pc (readReg s) i = some c) : execInstr s i = c.apply s := by
+  cases i <;> simp only [ctlOp, ctlOp.compact, branchOp, reduceCtorEq, Option.some.injEq,
+    Option.map_some, Option.map_none] at h
+  all_goals
+    subst h
+    rw [execInstr_eq_body s _ (Or.inr hpb) (Or.inl rfl) (Or.inl rfl)]
+    exec_unfold
+    all_goals first
+      | rfl
+      | (split <;> rename_i hc <;> simp only [hc, ↓reduceIte, Ctl.apply] <;> rfl)
 
 /-- The bytes a store may change: every byte outside `[pa, pa + n)` is unchanged. -/
 def WritesOnly (M M0 : W32 → UInt8) (pa : W32) (n : Nat) : Prop :=
@@ -809,17 +884,35 @@ theorem astep_next_sound {c : Code} {a b : AState} {s : State} (hv : c.valid = t
         · rename_i hpb
           have hpb' : s.pendingBranch = none := by rw [ha.pb, hpb]
           split at h
-          · rename_i t hbr
-            rw [hR, ← ha.pc] at hbr
+          · rename_i pc' pb' hct
+            rw [hR, ← ha.pc] at hct
             cases h
-            rw [execInstr_branch s i t hpb' hbr] at hstep
+            rw [execInstr_ctl s i _ hpb' hct] at hstep
+            unfold Ctl.apply at hstep
             refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_, ?_⟩
-            · rw [hstep]; simp [ha.pc]
+            · rw [hstep]; rfl
             · rw [hstep]; rfl
             · intro j; rw [hstep]; exact ha.regs j
             · rw [hstep]; exact ha.memRel.of_eq rfl rfl
             · rw [hstep]; exact hf.of_eq rfl rfl rfl hf.regFile hf.zeroReg
             · exact noExc _ hstep rfl
+          · rename_i pc' pb' r v hct
+            rw [hR, ← ha.pc] at hct
+            cases h
+            rw [execInstr_ctl s i _ hpb' hct] at hstep
+            unfold Ctl.apply at hstep
+            refine ⟨⟨?_, ?_, ?_, ?_⟩, ?_, ?_⟩
+            · rw [hstep]; rfl
+            · rw [hstep]; rfl
+            · intro j; rw [hstep]
+              show readReg (writeReg s r v) j = _
+              rw [readReg_writeReg_wr s r v hf.regFile j, hR]
+            · rw [hstep]; exact ha.memRel.of_eq (by simp [writeReg_proj_mem])
+                (by simp [writeReg_proj_cp0Status])
+            · exact frameW r v _ (by rw [hstep]; simp [writeReg_proj_mem])
+                (by rw [hstep]; simp [writeReg_proj_cp0Status])
+                (by rw [hstep]; simp [writeReg_proj_standby]) (by rw [hstep]; rfl)
+            · exact noExc _ hstep (by simp [writeReg_proj_cp0Status])
           · cases h
         · cases h
 

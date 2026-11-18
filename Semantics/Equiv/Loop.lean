@@ -9,7 +9,8 @@ Three tiers (the tactics are in `Tactic.lean`):
    condition, which is closed, and unrolls.
 2. **Small declared range** of the input that bounds the loop (`InputType.unsigned lo hi`):
    `holds_of_enum` splits the claim into one claim per value; each is a constant-trip-count claim.
-3. **Any input**: a loop invariant and a measure supplied by the user. `Ends.loop` is the rule on the
+3. **Any input**: a loop invariant and a measure (written by the user, or inferred by `EquivCheck`,
+   `Infer.lean`). `Ends.loop` is the rule on the
    abstract machine (sound by `Ends.sound`): from the loop head, the body either leaves the loop
    (`Seg` reaches the exit, or traps) or comes back to the head with the invariant re-established and
    the measure smaller. `Ends.ofSeg` gets from the start to the head.
@@ -134,6 +135,33 @@ theorem Ends.loop {c : Code} {P : AEnd → Prop} (head : W32) (J : (Reg → W32)
     | trap code => rw [hs] at hb; exact .trap hne hs hb
     | stuck => rw [hs] at hb; exact hb.elim
 
+/-- **The loop rule, from the start**: a segment from `a` to the loop head (arriving there with `J`),
+and the body obligation of `Ends.loop`. -/
+theorem Ends.ofLoop {c : Code} {P : AEnd → Prop} (head : W32) (J : (Reg → W32) → Prop)
+    (m : (Reg → W32) → Nat) (hne : head ≠ c.exit)
+    (hbody : ∀ (R : Reg → W32) (M : W32 → UInt8) (km erl : Bool), J (zeroR R) →
+      match astep c ⟨head, none, zeroR R, M, km, erl⟩ with
+      | .next b => Seg c head P (fun a' => a'.regs 0 = 0#32 ∧ J a'.regs ∧ m a'.regs < m (zeroR R)) b
+      | .trap code => P (.trap code)
+      | .stuck => False)
+    {a : AState} (hentry : Seg c head P (fun a' => a'.regs 0 = 0#32 ∧ J a'.regs) a) : Ends c P a :=
+  Ends.ofSeg (fun a' hpc hpb hq => Ends.loop head J m hne hbody a' hpc hpb hq.1 hq.2) hentry
+
+/-- Weakening the end condition. -/
+theorem Ends.mono {c : Code} {P Q : AEnd → Prop} (hPQ : ∀ e, P e → Q e) {a : AState}
+    (h : Ends c P a) : Ends c Q a := by
+  induction h with
+  | exit hpc hP => exact .exit hpc (hPQ _ hP)
+  | next hne hs _ ih => exact .next hne hs ih
+  | trap hne hs hP => exact .trap hne hs (hPQ _ hP)
+
+/-- **A goal put aside**: `Later p` is `p`, wrapped in a structure so that the symbolic executor
+(which evaluates by `whnf`) leaves it alone. The run of program B is wrapped in it while program A is
+being run (with A's loop rule), and taken up afterwards with B's own loop rule (`equiv_prove_loops`). -/
+structure Later (p : Prop) : Prop where
+  intro ::
+  get : p
+
 /-! ## Enumerating a small range -/
 
 namespace EquivSpec
@@ -161,6 +189,26 @@ theorem holds_of_enum (spec : EquivSpec) (hvA : spec.progA.code.valid = true)
     · simp [hj]
   have := h _ hk x xm hx RA RB MA MB kA eA kB eB hmA hmB
   rwa [hxeq] at this
+
+/-- The obligation of `holds_of_ends_later`: `AbsAgree` with B's run put aside (`Later`) until A's
+run ends. -/
+def AbsAgreeL (spec : EquivSpec) (x RA RB : Reg → W32) (MA MB : W32 → UInt8) (kA eA kB eB : Bool) :
+    Prop :=
+  Ends spec.progA.code (fun eA' => Later (Ends spec.progB.code
+      (fun eB' => eA'.observe spec.outputs spec.memOut = eB'.observe spec.outputs spec.memOut)
+      (start spec.progB.code spec.inputs x RB MB kB eB)))
+    (start spec.progA.code spec.inputs x RA MA kA eA)
+
+/-- **`Holds` from the abstract runs, B's run put aside**: as `holds_of_ends`, with the obligation
+`AbsAgreeL` (each program can then be given its own loop rule). -/
+theorem holds_of_ends_later (spec : EquivSpec) (hvA : spec.progA.code.valid = true)
+    (hvB : spec.progB.code.valid = true)
+    (h : ∀ (x : Reg → W32) (xm : W32 → W32), spec.Admissible x xm →
+      ∀ (RA RB : Reg → W32) (MA MB : W32 → UInt8) (kA eA kB eB : Bool),
+      spec.MemOK xm MA kA eA → spec.MemOK xm MB kB eB → spec.AbsAgreeL x RA RB MA MB kA eA kB eB) :
+    spec.Holds :=
+  holds_of_ends spec hvA hvB fun x xm hx RA RB MA MB kA eA kB eB hmA hmB =>
+    (h x xm hx RA RB MA MB kA eA kB eB hmA hmB).mono fun _ hl => hl.get
 
 end EquivSpec
 end Equiv

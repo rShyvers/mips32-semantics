@@ -70,6 +70,10 @@ structure EquivCase where
   spec : Equiv.EquivSpec
   theorem_ : String
   proof : if expectEquivalent then spec.Holds else spec.Refuted
+  /-- The inputs the harness runs, when they differ from the theorem's: a loop that runs up to 2^32
+  times is tested on a bounded range of its counter, with a fuel of 20000 steps (every test run must
+  finish); the theorem still covers every input of `spec`. -/
+  testInputs : Option (List (Equiv.Reg × Equiv.InputType)) := none
 
 open Equiv.Examples in
 def corpus : List EquivCase :=
@@ -144,6 +148,34 @@ def corpus : List EquivCase :=
     , note := "a0-a1 via subu vs nor+addiu+addu (two's-complement negate-and-add)"
     , spec := subTwos, theorem_ := "Equiv.Examples.sub_twos_complement_equiv : subTwos.Holds"
     , proof := sub_twos_complement_equiv }
+  , { name := "strength", basePath := "tests/equiv/strength_index.asm"
+    , variantPath := "tests/equiv/strength_pointer.asm", expectEquivalent := true
+    , note := "a0 + (i<<2) index loop vs pointer += 4 (a loop on each side; invariants inferred by EquivCheck)"
+    , spec := strength, theorem_ := "Equiv.Examples.strength_equiv : strength.Holds"
+    , proof := strength_equiv, testInputs := some [(4, .any), (5, .unsigned 0 300)] }
+  , { name := "count", basePath := "tests/equiv/count_loop.asm"
+    , variantPath := "tests/equiv/count_closed.asm", expectEquivalent := true
+    , note := "counting loop (slt) vs closed form a0 + 7*a1, a1 in [0, 2^31-1] (invariant inferred)"
+    , spec := countPair, theorem_ := "Equiv.Examples.count_equiv : countPair.Holds"
+    , proof := count_equiv, testInputs := some [(4, .any), (5, .signed 0 300)] }
+  , { name := "count_any", basePath := "tests/equiv/count_loop.asm"
+    , variantPath := "tests/equiv/count_closed.asm", expectEquivalent := false
+    , note := "the same pair with a1 any word (WRONG for a1 < 0)"
+    , spec := countAny, theorem_ := "Equiv.Examples.count_any_refuted : countAny.Refuted"
+    , proof := count_any_refuted, testInputs := some [(4, .any), (5, .signed (-300) 300)] }
+  , { name := "shl4", basePath := "tests/equiv/shl4_loop.asm"
+    , variantPath := "tests/equiv/shl4_unrolled.asm", expectEquivalent := true
+    , note := "doubling loop with a constant trip count vs unrolled"
+    , spec := shl4, theorem_ := "Equiv.Examples.shl4_equiv : shl4.Holds", proof := shl4_equiv }
+  , { name := "mul_offbyone", basePath := "tests/equiv/mul_loop_offbyone.asm"
+    , variantPath := "tests/equiv/mul_direct.asm", expectEquivalent := false
+    , note := "repeated-addition loop that runs a1+1 times vs mul (WRONG)"
+    , spec := mulOffByOne, theorem_ := "Equiv.Examples.mul_offbyone_refuted : mulOffByOne.Refuted"
+    , proof := mul_offbyone_refuted, testInputs := some [(4, .any), (5, .unsigned 0 300)] }
+  , { name := "call", basePath := "tests/equiv/call_helper.asm"
+    , variantPath := "tests/equiv/call_inlined.asm", expectEquivalent := true
+    , note := "a helper called with jal/jr vs inlined"
+    , spec := callPair, theorem_ := "Equiv.Examples.call_equiv : callPair.Holds", proof := call_equiv }
   ]
 
 structure CaseResult where
@@ -174,7 +206,12 @@ def runCase (c : EquivCase) (nRandom : Nat) : IO CaseResult := do
       if !(decide (code = embedded.code)) then
         ok := false; lines := lines ++ ["FAIL  an embedded program's text no longer assembles to its image"]
     | .error e => ok := false; lines := lines ++ [s!"FAIL  embedded program: {e}"]
-  let r := Equiv.Check.check c.spec c.basePath c.variantPath nRandom 0x5EED
+  let tspec := match c.testInputs with
+    | some ins => { c.spec with inputs := ins, fuel := 20000 }
+    | none => c.spec
+  if c.testInputs.isSome then
+    lines := lines ++ [s!"   tested on a bounded counter range: {tspec.inputs.map fun (r, t) => s!"${r.val}: {t.describe}"}"]
+  let r := Equiv.Check.check tspec c.basePath c.variantPath nRandom 0x5EED
   let diffs := r.tested.differences ++ r.statistical.differences
   let n := r.tested.inputs + r.statistical.inputs
   if diffs.isEmpty then

@@ -511,6 +511,8 @@ theorem mul_loop_equiv : mulLoopAll.Holds := by
     | simp only [BitVec.sub_zero]
     | exact ⟨Arith.mul_sub_step _ _ _, Arith.counter_dec _ ‹_›⟩
 
+-- six unrolled runs of the loop in one declaration (measured: see the commit)
+set_option maxHeartbeats 1000000 in
 /-- **The same pair with `$a1 ∈ [0, 5]`: equivalent for every such input**, by enumerating the six
 values of `$a1` (tier 2; no invariant, every run is unrolled). The claim is `Holds` of `mulLoopSmall`,
 whose input type for `$a1` is `.unsigned 0 5`. -/
@@ -956,5 +958,257 @@ main:                    main:
 and program B takes Address Error, so the outcomes differ. -/
 theorem load_misaligned_refuted : loadAlign.Refuted := by
   equiv_refute [] mem [(0x10010000, 0), (0x10010004, 0)]
+
+
+/-! ## Inferred loop invariants (`EquivCheck --prove`, no hand-written Lean)
+
+The invariants and measures below are **EquivCheck's output, unedited**: guessed from concrete runs
+of `step` (`Infer.lean`: registers affine in the iteration count, fitted over the inputs, filtered by
+a Houdini pass) and written into the proof by the tool; the kernel checks them like any other proof
+term. `equiv_prove_loops` runs each program with its own loop rule (`Ends.ofLoop`), B's run put aside
+until A's ends (`Later`), and closes the arithmetic with `bv_omega`, `equiv_arith` and the ring
+phase `equiv_ring` (`grind`, whose commutative-ring solver works modulo 2^32). -/
+
+/-- `tests/equiv/strength_index.asm`, verbatim. -/
+def strengthIndex : Source := asm! r#"# strength_index.asm — $t9 = the address of word $a1 of the array at $a0, by stepping an index:
+# i = 0, 1, …, $a1 ($a1 read as unsigned), p = $a0 + (i << 2). Equivalent to strength_pointer.asm.
+.text
+main:
+    addu  $t0, $zero, $zero      # i = 0
+    addu  $t9, $a0, $zero        # p = a0
+loop:
+    beq   $t0, $a1, done
+    sll   $zero, $zero, 0
+    addiu $t0, $t0, 1            # i = i + 1
+    sll   $t1, $t0, 2            # t1 = i * 4
+    addu  $t9, $a0, $t1          # p = a0 + i * 4
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/strength_pointer.asm`, verbatim. -/
+def strengthPointer : Source := asm! r#"# strength_pointer.asm — $t9 = the address of word $a1 of the array at $a0, by strength reduction:
+# the pointer steps by 4, $a1 times ($a1 read as unsigned). Equivalent to strength_index.asm.
+.text
+main:
+    addu  $t9, $a0, $zero        # p = a0
+    addu  $t0, $a1, $zero        # n = a1, the counter
+loop:
+    beq   $t0, $zero, done
+    sll   $zero, $zero, 0
+    addiu $t9, $t9, 4            # p = p + 4
+    addiu $t0, $t0, -1
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/count_loop.asm`, verbatim. -/
+def countLoop : Source := asm! r#"# count_loop.asm — $t9 = $a0 + 7 * $a1 by a counting loop: for (i = 0; i < $a1; i++) t9 += 7,
+# with a signed comparison (slt). Equivalent to count_closed.asm for $a1 >= 0 (for a negative $a1
+# the loop does not run).
+.text
+main:
+    addu  $t9, $a0, $zero        # acc = a0
+    addu  $t0, $zero, $zero      # i = 0
+loop:
+    slt   $t1, $t0, $a1          # i < a1 ?
+    beq   $t1, $zero, done
+    sll   $zero, $zero, 0
+    addiu $t9, $t9, 7            # acc = acc + 7
+    addiu $t0, $t0, 1            # i = i + 1
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/count_closed.asm`, verbatim. -/
+def countClosed : Source := asm! r#"# count_closed.asm — $t9 = $a0 + 7 * $a1 (mod 2^32) in closed form: (a1 << 3) - a1 + a0.
+.text
+main:
+    sll   $t1, $a1, 3            # 8 * a1
+    subu  $t1, $t1, $a1          # 7 * a1
+    addu  $t9, $a0, $t1
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/shl4_loop.asm`, verbatim. -/
+def shl4Loop : Source := asm! r#"# shl4_loop.asm — $t9 = $a0 * 16 (mod 2^32) by doubling 4 times in a loop (a constant trip count).
+# Equivalent to shl4_unrolled.asm.
+.text
+main:
+    addu  $t9, $a0, $zero        # t9 = a0
+    addiu $t0, $zero, 4          # 4 iterations
+loop:
+    addu  $t9, $t9, $t9          # t9 = 2 * t9
+    addiu $t0, $t0, -1
+    bne   $t0, $zero, loop
+    sll   $zero, $zero, 0
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/shl4_unrolled.asm`, verbatim. -/
+def shl4Unrolled : Source := asm! r#"# shl4_unrolled.asm — $t9 = $a0 * 16 (mod 2^32): the loop of shl4_loop.asm unrolled.
+.text
+main:
+    addu  $t9, $a0, $a0
+    addu  $t9, $t9, $t9
+    addu  $t9, $t9, $t9
+    addu  $t9, $t9, $t9
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/mul_loop_offbyone.asm`, verbatim. -/
+def mulLoopOffByOne : Source := asm! r#"# mul_loop_offbyone.asm — a WRONG repeated-addition multiplication: the counter starts at $a1 + 1,
+# so it adds $a0 one time too many ($t9 = $a0 * ($a1 + 1)). Not equivalent to mul_direct.asm.
+.text
+main:
+    addu  $t9, $zero, $zero      # t9 = 0
+    addiu $t0, $a1, 1            # t0 = a1 + 1 (the bug)
+loop:
+    beq   $t0, $zero, done
+    sll   $zero, $zero, 0
+    addu  $t9, $t9, $a0          # t9 = t9 + a0
+    addiu $t0, $t0, -1
+    beq   $zero, $zero, loop
+    sll   $zero, $zero, 0
+done:
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/call_helper.asm`, verbatim. -/
+def callHelper : Source := asm! r#"# call_helper.asm — $t9 = 3 * $a0 + $a1, computing 3 * x in a helper called with JAL and returning
+# with JR $ra (in Release 6, JALR with rd = 0). Equivalent to call_inlined.asm.
+.text
+main:
+    j     start
+    sll   $zero, $zero, 0
+triple:                          # $v1 = 3 * $a0
+    addu  $v1, $a0, $a0
+    jr    $ra
+    addu  $v1, $v1, $a0          # in the delay slot of the return
+start:
+    jal   triple
+    sll   $zero, $zero, 0
+    addu  $t9, $v1, $a1
+    li    $v0, 10
+    syscall
+"#
+/-- `tests/equiv/call_inlined.asm`, verbatim. -/
+def callInlined : Source := asm! r#"# call_inlined.asm — $t9 = 3 * $a0 + $a1 with the helper of call_helper.asm inlined.
+.text
+main:
+    addu  $v1, $a0, $a0
+    addu  $v1, $v1, $a0
+    addu  $t9, $v1, $a1
+    li    $v0, 10
+    syscall
+"#
+
+/-- `mul_loop.asm` vs `mul_direct.asm` (`mulLoopAll`), proved with EquivCheck's invariant. -/
+theorem mul_loop_auto_equiv : mulLoopAll.Holds := by
+  equiv_prove_loops
+    loopA (head := 0x00400008#32)
+      (inv := fun x R => R 4 = x 4 ∧
+          R 5 = x 5 ∧
+          R 25 = x 4 * (x 5 - R 8))
+      (measure := fun _ R => (R 8).toNat)
+
+/-- `strength_index.asm` vs `strength_pointer.asm`: `a0 + (i << 2)` against a pointer stepped by 4. -/
+def strength : EquivSpec where
+  progA := strengthIndex
+  progB := strengthPointer
+  inputs := [(a0, .any), (a1, .any)]
+  outputs := [t9]
+
+/-- **Strength reduction, a loop on each side: equivalent for every `$a0`, `$a1`** (up to 2^32 - 1
+iterations). Program A keeps `$t9 = $a0 + 4 * i` with the index `i` in `$t0` counting up to `$a1`;
+program B keeps `$t9 = $a0 + 4 * ($a1 - n)` with `n` in `$t0` counting down to 0. Both invariants
+and measures are EquivCheck's. -/
+theorem strength_equiv : strength.Holds := by
+  equiv_prove_loops
+    loopA (head := 0x00400008#32)
+      (inv := fun x R => R 4 = x 4 ∧
+          R 5 = x 5 ∧
+          R 25 = x 4 + 4#32 * R 8 ∧
+          (R 8).toNat ≤ (R 5).toNat)
+      (measure := fun _ R => (R 5 - R 8).toNat)
+    loopB (head := 0x00400008#32)
+      (inv := fun x R => R 4 = x 4 ∧
+          R 5 = x 5 ∧
+          R 25 = x 4 + 4#32 * (x 5 - R 8))
+      (measure := fun _ R => (R 8).toNat)
+
+/-- `count_loop.asm` vs `count_closed.asm` with `$a1 ∈ [0, 2^31 - 1]` (signed). -/
+def countPair : EquivSpec where
+  progA := countLoop
+  progB := countClosed
+  inputs := [(a0, .any), (a1, .signed 0 2147483647)]
+  outputs := [t9]
+
+/-- **A counting loop (`i < n`, signed) vs its closed form `a0 + 7 * a1`: equivalent for every
+`$a1 ≥ 0`.** The order fact `i ≤ n` of the inferred invariant and the declared range of `$a1` give
+`i = n` at the exit. -/
+theorem count_equiv : countPair.Holds := by
+  equiv_prove_loops
+    loopA (head := 0x00400008#32)
+      (inv := fun x R => R 4 = x 4 ∧
+          R 5 = x 5 ∧
+          R 25 = x 4 + 7#32 * R 8 ∧
+          (R 8).toNat ≤ (R 5).toNat)
+      (measure := fun _ R => (R 5 - R 8).toNat)
+
+/-- The same pair with `$a1` any word. -/
+def countAny : EquivSpec where
+  progA := countLoop
+  progB := countClosed
+  inputs := [(a0, .any), (a1, .any)]
+  outputs := [t9]
+
+/-- **Without the range, NOT equivalent**: at `$a1 = -1` the loop does not run (`$t9 = 0`) while the
+closed form gives `-7`. The counterexample is EquivCheck's. -/
+theorem count_any_refuted : countAny.Refuted := by
+  equiv_refute [(a0, 0x00000000), (a1, 0xffffffff)]
+
+/-- `shl4_loop.asm` vs `shl4_unrolled.asm`: doubling 4 times in a loop vs unrolled. -/
+def shl4 : EquivSpec where
+  progA := shl4Loop
+  progB := shl4Unrolled
+  inputs := [(a0, .any)]
+  outputs := [t9]
+
+/-- **A loop with a constant trip count vs its unrolling: equivalent for every `$a0`.** `$t9`
+doubles each iteration, not affine in the iteration count, so no invariant is inferred; EquivCheck
+sees the same trip count on every sampled input and lets `equiv_prove` unroll the loop. -/
+theorem shl4_equiv : shl4.Holds := by equiv_prove
+
+/-- `mul_loop_offbyone.asm` vs `mul_direct.asm`. -/
+def mulOffByOne : EquivSpec where
+  progA := mulLoopOffByOne
+  progB := mulDirect
+  inputs := [(a0, .any), (a1, .any)]
+  outputs := [t9]
+
+/-- **An off-by-one multiplication loop: NOT equivalent.** At `$a0 = 1`, `$a1 = -1` the counter
+`$a1 + 1` is 0, so the loop does not run (`$t9 = 0`), while `mul` gives `-1`. The counterexample is
+EquivCheck's (the difference with the shortest runs). -/
+theorem mul_offbyone_refuted : mulOffByOne.Refuted := by
+  equiv_refute [(a0, 0x00000001), (a1, 0xffffffff)]
+
+/-- `call_helper.asm` vs `call_inlined.asm`: a helper called with `jal`, returning with `jr $ra`. -/
+def callPair : EquivSpec where
+  progA := callHelper
+  progB := callInlined
+  inputs := [(a0, .any), (a1, .any)]
+  outputs := [t9]
+
+/-- **A call to a helper vs the helper inlined: equivalent for every input**, by plain
+`equiv_prove`: `jal` links `$ra` to a concrete address, and `jr $ra` (`jalr $zero, $ra`) jumps back to
+it (`ctlOp`, `Basic.lean`). -/
+theorem call_equiv : callPair.Holds := by equiv_prove
 
 end Equiv.Examples

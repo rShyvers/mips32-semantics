@@ -27,11 +27,14 @@ The tactics prove `EquivSpec.Holds` / `EquivSpec.Refuted` through `holds_of_ends
 Every step is checked by the kernel: `decide` and the `whnf` replacements are definitional unfolding
 of `astep`, whose soundness is `Ends.sound`.
 
-Limits: the executor knows the instructions of `simpleOp`/`memOp`/`branchOp` (no FPU, no compact
-branches, no `jal`/`jr`, no LL/SC); memory addresses must be concrete when a load or store executes
-(a pointer held in an input register is not handled); `equiv_prove_loop` handles one loop, in program
-A, with an invariant on registers only (B is run after A by plain symbolic execution); no invariant
-inference.
+* `equiv_prove_loops loopA (…) loopB (…)`: a loop in A, in B or in both, each with its own invariant
+  and measure (`Ends.ofLoop`; B's run is put aside with `Later` while A runs). `EquivCheck` infers
+  the invariants (`Infer.lean`). Its arithmetic phase is the ring phase `equiv_ring` (`grind`).
+
+Limits: the executor knows the instructions of `simpleOp`/`memOp`/`ctlOp` (no FPU, no LL/SC, no
+`b*zalc`); a register jump (`jr`, `jalr`) must reach a known address (a `$ra` set by `jal` is one);
+memory addresses must be concrete when a load or store executes (a pointer held in an input register
+is not handled); one loop per program, with an invariant on registers only.
 -/
 
 namespace Equiv
@@ -143,33 +146,57 @@ elab "equiv_is_seg" : tactic => do
   let t ← getMainTarget
   unless t.isAppOf ``Equiv.Seg do throwError "not a Seg goal"
 
-/-- One step of the symbolic execution (see `equiv_run`). -/
+/-- Fail on a goal put aside (`Later`, see `equiv_prove_loops`); `equiv_is_later`: fail otherwise. -/
+elab "equiv_not_later" : tactic => do
+  let t ← getMainTarget
+  if t.isAppOf ``Equiv.Later then throwError "a goal put aside (Later)"
+elab "equiv_is_later" : tactic => do
+  let t ← getMainTarget
+  unless t.isAppOf ``Equiv.Later do throwError "not a goal put aside (Later)"
+
+/-- Fail if the goal has an `if-then-else` (a `pc` that depends on a branch condition is split
+first, by `equiv_split`). -/
+elab "equiv_no_ite" : tactic => do
+  let t ← getMainTarget
+  if (t.find? fun e => e.isAppOfArity ``ite 5).isSome then throwError "the goal has an if-then-else"
+
+/-- Decide a closed fact about `pc` (`pc = exit`, `pc ≠ cut`, …). A `pc` that came from a register
+(the target of `jr`/`jalr`, a link written by `jal`) is a read of the abstract register function,
+whose value is closed but whose term mentions the inputs: it is evaluated first
+(`equiv_regs_simp`). -/
+macro "equiv_decide_pc" : tactic => `(tactic| first
+  | (dsimp only; decide)
+  | (equiv_no_ite; equiv_regs_simp; done)
+  | (equiv_no_ite; equiv_regs_simp; decide))
+
+/-- One step of the symbolic execution (see `equiv_run`). A goal put aside (`Later`) is left alone. -/
 macro "equiv_step" : tactic => `(tactic|
-  (first
+  (equiv_not_later
+   first
     | (equiv_is_ends
        refine Equiv.Ends.exit ?pc ?_
-       case pc => (dsimp only; decide)
+       case pc => equiv_decide_pc
        try equiv_whnf
        try dsimp only)
     | (equiv_is_ends
        refine Equiv.Ends.step ?pc ?_
-       case pc => (dsimp only; decide)
+       case pc => equiv_decide_pc
        equiv_whnf
        try dsimp only)
     | (equiv_is_seg
        refine Equiv.Seg.exit ?pc ?_
-       case pc => (dsimp only; decide)
+       case pc => equiv_decide_pc
        try equiv_whnf
        try dsimp only)
     | (equiv_is_seg
        refine Equiv.Seg.cut ?ne ?pc ?pb ?_
-       case ne => (dsimp only; decide)
-       case pc => (dsimp only; decide)
+       case ne => equiv_decide_pc
+       case pc => equiv_decide_pc
        case pb => rfl
        try dsimp only)
     | (equiv_is_seg
        refine Equiv.Seg.step ?pc ?_
-       case pc => (dsimp only; decide)
+       case pc => equiv_decide_pc
        equiv_whnf
        try dsimp only)
     | (simp only [Equiv.memOp]
@@ -178,11 +205,8 @@ macro "equiv_step" : tactic => `(tactic|
        try dsimp only)
     | (equiv_split <;> (try equiv_whnf) <;> (try dsimp only))))
 
-/-- Symbolically execute: apply `equiv_step` to every goal until no goal makes progress. An
-iterative worklist (not `repeat'`), so that long runs do not exhaust the recursion depth; at most
-`20000` steps (a loop whose trip count depends on a symbolic input would otherwise unroll
-without end: use `equiv_prove_enum` or `equiv_prove_loop`). -/
-elab "equiv_run" : tactic => do
+/-- The worklist of `equiv_run`, with the step tactic `step`. -/
+def runWith (step : TSyntax `tactic) : TacticM Unit := do
   let mut pending := (← getGoals)
   let mut finished : Array MVarId := #[]
   for _ in [0:20000] do
@@ -194,7 +218,7 @@ elab "equiv_run" : tactic => do
       else
         setGoals [g]
         let saved ← saveState
-        let ok ← tryCatchRuntimeEx (do evalTactic (← `(tactic| equiv_step)); pure true)
+        let ok ← tryCatchRuntimeEx (do evalTactic step; pure true)
           (fun _ => do saved.restore; pure false)
         if ok then
           pending := (← getGoals) ++ rest
@@ -202,6 +226,17 @@ elab "equiv_run" : tactic => do
           finished := finished.push g
           pending := rest
   setGoals (finished.toList ++ pending)
+
+/-- Symbolically execute: apply `equiv_step` to every goal until no goal makes progress. An
+iterative worklist (not `repeat'`), so that long runs do not exhaust the recursion depth; at most
+`20000` steps (a loop whose trip count depends on a symbolic input would otherwise unroll
+without end: use `equiv_prove_enum` or `equiv_prove_loop`). -/
+elab "equiv_run" : tactic => do runWith (← `(tactic| equiv_step))
+
+/-- `equiv_run` for a run on concrete values (`equiv_refute`): after each step the register reads
+are evaluated (`equiv_regs_simp`), so that the terms of a long run (a loop) stay small. -/
+elab "equiv_run_concrete" : tactic => do
+  runWith (← `(tactic| (equiv_step; try equiv_regs_simp)))
 
 /-- The simp set that turns the outcomes of the abstract runs into equations over the input values:
 the outcome constructors, the register writes `wr`, the start register file, register numbers,
@@ -248,6 +283,18 @@ macro "equiv_arith" : tactic => `(tactic| (
     BitVec.add_zero, BitVec.zero_add, BitVec.sub_zero] at *)
   all_goals bv_omega))
 
+/-- **The ring phase**: `grind` (Lean core), whose commutative-ring solver works modulo `2^32` on
+`BitVec 32` (products of inputs and registers, as loop invariants have them: `t9 = a0 * (a1 - t0)`),
+together with its linear arithmetic on `toNat`. Fails (and changes nothing) if the goal is not
+closed. -/
+macro "equiv_ring" : tactic => `(tactic| grind)
+
+/-- The ring phase after turning signed comparisons into `toNat` facts (`ArithNorm`). -/
+macro "equiv_signed_ring" : tactic => `(tactic| (
+  simp only [_root_.asSigned, Equiv.InputType.admits, decide_eq_true_eq,
+    BitVec.toInt_eq_toNat_cond] at *
+  grind))
+
 /-- Close a goal about signed overflow / signed comparisons through `toInt` and `omega`. -/
 macro "equiv_int" : tactic => `(tactic| (
   simp only [_root_.addOverflows, _root_.subOverflows, _root_.asSigned, decide_eq_true_eq,
@@ -275,7 +322,7 @@ macro "equiv_intro" : tactic => `(tactic| (
     List.map_nil, List.nil_append, List.cons_append, List.append_nil, List.map_append,
     false_implies, implies_true, and_true, true_and, Bool.not_true, Bool.not_false, Bool.or_false,
     Bool.false_or, Bool.or_true, Bool.true_or, Bool.false_eq_true, forall_const,
-    Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.start] at hx hmA hmB ⊢
+    Equiv.EquivSpec.AbsAgree, Equiv.EquivSpec.AbsAgreeL, Equiv.EquivSpec.start] at hx hmA hmB ⊢
   try (obtain ⟨⟨hkA, heA⟩, hmA⟩ := hmA; subst hkA heA)
   try (obtain ⟨⟨hkB, heB⟩, hmB⟩ := hmB; subst hkB heB)
   try equiv_mem_simp at hmA hmB))
@@ -291,7 +338,8 @@ macro "equiv_prove" : tactic => `(tactic| (
   all_goals (try equiv_simp)
   all_goals (try bv_omega)
   all_goals (try equiv_int)
-  all_goals (try equiv_arith)))
+  all_goals (try equiv_arith)
+  all_goals (try equiv_ring)))
 
 /-- **Prove `spec.Refuted` from a concrete input** `l` (a list of (register, value) pairs; every
 other register 0): reduce to the abstract runs from those register values (`refuted_of_ends`), run
@@ -312,7 +360,7 @@ macro_rules
       true_and, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or, Bool.or_true,
       Bool.true_or, forall_const, Equiv.EquivSpec.AbsDiffer, Equiv.EquivSpec.start] at hmA hmB ⊢
     try equiv_mem_simp at hmA hmB
-    equiv_run
+    equiv_run_concrete
     all_goals equiv_simp
     all_goals decide))
 
@@ -351,7 +399,8 @@ macro_rules
     case' entry => equiv_run
     all_goals (try equiv_simp)
     all_goals (try bv_omega)
-    all_goals (try equiv_arith)))
+    all_goals (try equiv_arith)
+    all_goals (try equiv_ring)))
 
 /-- **Prove `spec.Holds` by enumerating one input** (tier 2): the input `r` is declared
 `.unsigned lo hi` in the spec; the claim is split into one claim per value, each proved by symbolic
@@ -371,6 +420,64 @@ macro_rules
       equiv_run)
     all_goals (try equiv_simp)
     all_goals (try bv_omega)
-    all_goals (try equiv_arith)))
+    all_goals (try equiv_arith)
+    all_goals (try equiv_ring)))
+
+end Equiv
+
+namespace Equiv
+
+/-- A loop of one program for `equiv_prove_loops`: its head (the address the loop rule cuts at), the
+invariant `fun x R => …` on the input `x` and the register values `R` at the head, and the measure
+`fun x R => …` (a natural number every iteration decreases). -/
+syntax equivLoopSpec := "(" &"head" " := " term ")" "(" &"inv" " := " term ")"
+  "(" &"measure" " := " term ")"
+
+/-- **Prove `spec.Holds` when A, B or both have a loop**: `equiv_prove_loops loopA (head := …)
+(inv := …) (measure := …) loopB (…)`, either part optional (a program without one is run by plain
+symbolic execution, which unrolls a loop with a constant trip count). A's run comes first (with its
+loop rule, `Ends.ofLoop`); B's run is put aside (`Later`, `holds_of_ends_later`) and taken up at each
+end of A's, with B's loop rule. What remains, closed by the arithmetic phases (`bv_omega`,
+`equiv_arith`, `equiv_ring`) or left open: each invariant at entry and after one iteration, each
+measure decreasing, and the outcome equality at the two exits. -/
+syntax "equiv_prove_loops" (&" loopA " equivLoopSpec)? (&" loopB " equivLoopSpec)? : tactic
+
+open _root_.Lean in
+/-- The run of one program: with its loop rule when a loop is given, else plain `equiv_run`. -/
+def loopPhase (x : Ident) : Option (TSyntax ``equivLoopSpec) → MacroM (TSyntax `tactic)
+  | none => `(tactic| equiv_run)
+  | some l => match l with
+    | `(equivLoopSpec| (head := $h) (inv := $J) (measure := $m)) => `(tactic| (
+        refine Equiv.Ends.ofLoop $h ($J $x) ($m $x) (by decide) ?_ ?_
+        intro R M km erl hJ
+        equiv_whnf
+        equiv_run))
+    | _ => Macro.throwUnsupported
+
+macro_rules
+  | `(tactic| equiv_prove_loops $[loopA $a]? $[loopB $b]?) => do
+    let x := Lean.mkIdent `x
+    let phaseA ← loopPhase x a
+    let phaseB ← loopPhase x b
+    `(tactic| (
+      equiv_unfold_spec
+      apply Equiv.EquivSpec.holds_of_ends_later _ (by decide) (by decide)
+      intro $x:ident xm hx RA RB MA MB kA eA kB eB hmA hmB
+      simp only [Equiv.EquivSpec.Admissible, Equiv.EquivSpec.MemOK, Equiv.EquivSpec.usesMemory,
+        Equiv.EquivSpec.memWords, List.forall_mem_cons, List.not_mem_nil, List.isEmpty,
+        List.flatMap_cons, List.flatMap_nil, List.range_succ, List.range_zero, List.map_cons,
+        List.map_nil, List.nil_append, List.cons_append, List.append_nil, List.map_append,
+        false_implies, implies_true, and_true, true_and, Bool.not_true, Bool.not_false, Bool.or_false,
+        Bool.false_or, Bool.or_true, Bool.true_or, Bool.false_eq_true, forall_const,
+        Equiv.EquivSpec.AbsAgreeL, Equiv.EquivSpec.start] at hx hmA hmB ⊢
+      try (obtain ⟨⟨hkA, heA⟩, hmA⟩ := hmA; subst hkA heA)
+      try (obtain ⟨⟨hkB, heB⟩, hmB⟩ := hmB; subst hkB heB)
+      try equiv_mem_simp at hmA hmB
+      $phaseA
+      all_goals (try (equiv_is_later; refine Equiv.Later.intro ?_; $phaseB))
+      all_goals (try equiv_simp)
+      all_goals (try and_intros)
+      all_goals (try equiv_ring)
+      all_goals (try equiv_signed_ring)))
 
 end Equiv

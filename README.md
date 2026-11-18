@@ -83,10 +83,13 @@ theorem mul_const5_equiv : mulConst5.Holds := by equiv_prove
 branch vs branchless `abs`, `max` and `sign`, and a multiplication loop) and refutes the two
 deliberately wrong ones with a concrete input, and the memory pairs (array sum, 4-word copy, an
 off-by-one copy and a misaligned load, both refuted); `EquivHarness` tests the same pairs. Tactics:
-`equiv_prove` (straight-line code and forward branches), `equiv_refute [(reg, value)]`,
-`equiv_prove_enum r lo hi` (an input with a small declared range), `equiv_prove_loop` (a loop, with a
-user-supplied invariant and measure). Their last phase, `equiv_arith`, turns signed comparisons and
-sign masks into `toNat` facts for `bv_omega`; a goal that is still open is shown to the user.
+`equiv_prove` (straight-line code, forward branches, loops with a constant trip count, calls with
+`jal`/`jalr`/`jr` to known addresses, compact branches), `equiv_refute [(reg, value)]`,
+`equiv_prove_enum r lo hi` (an input with a small declared range), `equiv_prove_loops` (a loop in A,
+B or both, each with an invariant and a measure). Their last phases, `equiv_arith` (signed
+comparisons and sign masks as `toNat` facts for `bv_omega`) and `equiv_ring` (`grind`, ring
+arithmetic modulo 2^32), close the arithmetic; a goal that is still open is shown to the user.
+`Semantics/Equiv/LibraryExample.lean` shows the API in a few lines.
 
 ### Check two functions for equivalence
 
@@ -97,10 +100,14 @@ lake exe EquivCheck A.asm B.asm --mem-in 0x10010000:4 --mem-out 0x10010020:16 --
 ```
 
 The report keeps its levels apart: Tested (edge values), Statistical (random inputs, seed), Rule coverage
-(instructions executed), Proved (the Lean file it writes, `equiv_prove` or `equiv_refute` with the first
-difference, checked with `lake env lean` under `--prove`, with its `#print axioms`). Each difference is
+(instructions executed), Proved (the Lean file it writes, checked with `lake env lean` under `--prove`, with
+its `#print axioms`: `equiv_refute` on the difference with the shortest runs, `equiv_prove`, or, for a loop
+whose trip count depends on the input, `equiv_prove_loops` with an invariant and a measure **inferred from
+concrete runs**, no hand-written Lean; `Semantics/Equiv/Infer.lean`). Each difference is
 listed with its input and both outcomes; goals a proof attempt leaves open are printed under Proved
-(and in the JSON), and the Lean file marks where to close them. `--help` lists the options.
+(and in the JSON), and the Lean file marks where to close them. The JSON (`--json`) has a stable `verdict`
+(`proved_equivalent`, `proved_refuted`, `difference_found`, `no_difference_found`) for callers that are not
+Lean. `--help` lists the options.
 
 ## Instruction coverage
 

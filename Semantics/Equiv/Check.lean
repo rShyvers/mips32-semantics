@@ -18,8 +18,8 @@ anything by itself about all inputs: the levels of the report are kept apart.
   with the other registers random too.
 * **Rule coverage**: which instructions (constructors) each program executed in those runs, and which
   instructions of the program never ran.
-* **Proved**: the Lean theorem the tool writes (`equiv_prove`, or `equiv_refute` with the first
-  difference found) and, when asked, the result of checking it with `lake env lean`.
+* **Proved**: filled by the command line (`Cli.lean`): the Lean theorem the tool writes and, when
+  asked, the result of checking it with `lake env lean`.
 -/
 
 namespace Equiv.Check
@@ -146,6 +146,16 @@ structure Report where
   axioms : String
   /-- the goals the proof attempt left open (pretty-printed by Lean), if any -/
   openGoals : List String := []
+  /-- the proof method of the written file (`equiv_prove`, `equiv_prove_loops`, …) -/
+  method : String := "-"
+  /-- the proof attempts made, in order: (method, result) -/
+  attempts : List (String × String) := []
+  /-- what the proof does with each program (no loop / unrolled / inferred invariant / why not) -/
+  plans : List (String × String) := []
+  /-- the inferred loop invariants: (program, head, invariant, measure) -/
+  invariants : List (String × String × String × String) := []
+  /-- the overall verdict (see `Report.json`) -/
+  verdict : String := "no_difference_found"
 
 def showInput (l : List (Reg × W32)) : String :=
   ", ".intercalate (l.map fun (r, v) => s!"${r.val}=0x{v.toHex} ({v.toInt})")
@@ -221,83 +231,6 @@ def randomInputs (ins : List (Reg × InputType)) (memWords : List (W32 × InputT
     oth := oth ++ [regsF]
   return (res, oth)
 
-/-- The program has a backward branch or jump (a loop). -/
-def hasBackwardBranch (c : Code) : Bool :=
-  (List.range c.instrs.length).any fun k =>
-    let pc := c.addr k
-    match c.instrs[k]? with
-    | some i => match branchOp pc (fun _ => 0#32) i with
-      | some _ =>
-        let back (off : W32) := (signExt16 off).msb
-        match i with
-        | .beq _ _ off | .bne _ _ off | .blez _ off | .bgtz _ off | .bltz _ off | .bgez _ off => back off
-        | .j t => decide ((((pc + 4#32) &&& 0xf0000000#32) ||| ((t &&& 0x3FFFFFF#32) <<< 2)).toNat ≤ pc.toNat)
-        | _ => false
-      | none => false
-    | none => false
-
-/-- The proof attempt the tool writes: `equiv_refute` with a difference; otherwise `equiv_prove` for
-loop-free programs, `equiv_prove_enum` when a program loops and an input has a declared unsigned range
-of at most 64 values; otherwise none (a loop needs an invariant: `equiv_prove_loop`). -/
-def proofTactic (spec : EquivSpec) : Option String :=
-  if !(hasBackwardBranch spec.progA.code || hasBackwardBranch spec.progB.code) then some "equiv_prove"
-  else
-    match spec.inputs.find? (fun p => match p.2 with
-        | .unsigned lo hi => hi - lo ≤ 64 | _ => false) with
-    | some (r, .unsigned lo hi) => some s!"equiv_prove_enum {r.val} {lo} {hi}"
-    | _ => if spec.inputs.isEmpty then some "equiv_prove" else none
-
-/-- The Lean text of a spec with the proof attempt (`equiv_prove`, or `equiv_refute` with `cex`). -/
-def leanFile (srcA srcB : String) (spec : EquivSpec) (thm : String)
-    (cex : Option (List (Reg × W32) × List (W32 × W32))) : String :=
-  let raw (t : String) : String :=
-    let hashes := (List.range 8).find? (fun n => !(t.splitOn ("\"" ++ "".pushn '#' (n + 1))).length > 1)
-    let h := "".pushn '#' ((hashes.getD 8) + 1)
-    s!"asm! r{h}\"{t}\"{h}"
-  let ty : InputType → String
-    | .any => ".any"
-    | .signed lo hi => s!"(.signed ({lo}) ({hi}))"
-    | .unsigned lo hi => s!"(.unsigned {lo} {hi})"
-    | .nonzero => ".nonzero"
-  let ins := ", ".intercalate (spec.inputs.map fun (r, t) => s!"({r.val}, {ty t})")
-  let outs := ", ".intercalate (spec.outputs.map fun r => s!"{r.val}")
-  let memIn := ", ".intercalate (spec.memIn.map fun r =>
-    s!"\{ base := 0x{r.base.toHex}, words := {r.words}, ty := {ty r.ty} }")
-  let memOut := ", ".intercalate (spec.memOut.map fun (b, n) => s!"(0x{b.toHex}, {n})")
-  let goal := match cex with
-    | none => match proofTactic spec with
-      | some tac => s!"theorem {thm} : spec.Holds := by
-  {tac}
-  -- ===== YOUR CLOSING PROOF GOES HERE =====
-  -- If `{tac}` leaves goals (the EquivCheck report lists them under \"Proved\"), they are facts
-  -- about the input values `x r` (and the case hypotheses): close them here, e.g. `all_goals bv_omega`.
-  -- ========================================"
-      | none => s!"-- A program loops and no input has a small declared range: supply a loop invariant, e.g.
--- theorem {thm} : spec.Holds := by
---   equiv_prove_loop (head := <loop head address>) (inv := fun x R => …) (measure := fun x R => …)
-theorem {thm} : True := trivial"
-    | some (l, m) =>
-      let vs := ", ".intercalate (l.map fun (p : Reg × W32) => s!"({p.1.val}, 0x{p.2.toHex})")
-      let ms := ", ".intercalate (m.map fun (p : W32 × W32) => s!"(0x{p.1.toHex}, 0x{p.2.toHex})")
-      s!"theorem {thm} : spec.Refuted := by equiv_refute [{vs}] mem [{ms}]"
-  s!"import Semantics.Equiv.Tactic
-import Semantics.Equiv.Source
-open Equiv
-
-/-- Written by EquivCheck. -/
-def spec : EquivSpec where
-  progA := {raw srcA}
-  progB := {raw srcB}
-  inputs := [{ins}]
-  outputs := [{outs}]
-  memIn := [{memIn}]
-  memOut := [{memOut}]
-  fuel := {spec.fuel}
-
-{goal}
-#print axioms {thm}
-"
-
 def Level.text (l : Level) : String :=
   let head := s!"{l.name}: {l.inputs} inputs ({l.scope}): " ++
     (if l.differences.isEmpty then s!"no difference in {l.inputs - l.unfinished} compared inputs"
@@ -311,6 +244,13 @@ def goalsText (gs : List String) : String :=
   if gs.isEmpty then "" else
     s!"\n    open goals ({gs.length}), what is left to prove:" ++
       String.join (gs.map fun g => "\n" ++ "\n".intercalate ((g.splitOn "\n").map ("      " ++ ·)))
+
+def plansText (ps : List (String × String)) : String :=
+  String.join (ps.map fun (n, d) => s!"\n    program {n}: {d}")
+
+def attemptsText (as : List (String × String)) : String :=
+  if as.length ≤ 1 then "" else
+    "\n    attempts:" ++ String.join (as.map fun (m, st) => s!"\n      {m}: {st}")
 
 def Report.text (r : Report) : String :=
   let ins := ", ".intercalate ((r.spec.inputs.map fun (reg, t) => s!"${reg.val}: {t.describe}") ++
@@ -333,7 +273,8 @@ LEVELS (each with its own scope; none implies another)
   Rule coverage (the exit instruction itself is never executed: the run stops there):
                  A executed {r.coverageA.length} instruction kinds {r.coverageA.reverse}; not executed: {notRun r.programA r.coverageA}
                  B executed {r.coverageB.length} instruction kinds {r.coverageB.reverse}; not executed: {notRun r.programB r.coverageB}
-  Proved: {r.theorem_}: {r.proved}{if r.axioms.isEmpty then "" else "\n    axioms: " ++ r.axioms}{goalsText r.openGoals}
+  Proved: {r.theorem_}: {r.proved}{if r.axioms.isEmpty then "" else "\n    axioms: " ++ r.axioms}{goalsText r.openGoals}{plansText r.plans}{attemptsText r.attempts}
+VERDICT: {r.verdict}
 "
 
 def Difference.json (d : Difference) : Json :=
@@ -346,8 +287,18 @@ def Level.json (l : Level) : Json :=
     ("unfinished", Json.num l.unfinished),
     ("differences", Json.arr (l.differences.map Difference.json).toArray)]
 
+/-- **The JSON report** (`--json FILE`). Stable fields, for a caller that is not Lean:
+* `schema` (1), `verdict`: `proved_equivalent` (the `Holds` theorem was checked by Lean),
+  `proved_refuted` (the `Refuted` theorem was checked), `difference_found` (a test found a difference;
+  no checked proof), `no_difference_found` (no test found one; no checked proof);
+* `programA`, `programB`, `scope` (inputs, outputs, fuel), `tested` and `statistical` (each with
+  `inputs`, `unfinished`, `differences` = list of {input, A, B}), `coverage`;
+* `proved`: `theorem`, `status`, `axioms`, `open_goals` (strings), `method`, `attempts` (list of
+  {method, status}), `plans` ({program, plan}), `invariants` ({program, head, invariant, measure}).
+Other fields may be added; these keep their names and meaning. -/
 def Report.json (r : Report) : Json :=
   Json.mkObj [
+    ("schema", Json.num 1), ("verdict", Json.str r.verdict),
     ("programA", Json.str r.nameA), ("programB", Json.str r.nameB),
     ("scope", Json.mkObj [
       ("semantics", Json.str "Lean model step, MIPS32 Release 6, little-endian, Fixed Mapping MMU"),
@@ -365,7 +316,15 @@ def Report.json (r : Report) : Json :=
       ("B_not_executed", Json.arr ((r.programB.filter (!r.coverageB.contains ·)).map Json.str).toArray)]),
     ("proved", Json.mkObj [("theorem", Json.str r.theorem_), ("status", Json.str r.proved),
       ("axioms", Json.str r.axioms),
-      ("open_goals", Json.arr (r.openGoals.map Json.str).toArray)])]
+      ("open_goals", Json.arr (r.openGoals.map Json.str).toArray),
+      ("method", Json.str r.method),
+      ("attempts", Json.arr (r.attempts.map fun (m, st) =>
+        Json.mkObj [("method", Json.str m), ("status", Json.str st)]).toArray),
+      ("plans", Json.arr (r.plans.map fun (n, d) =>
+        Json.mkObj [("program", Json.str n), ("plan", Json.str d)]).toArray),
+      ("invariants", Json.arr (r.invariants.map fun (n, h, i, m) =>
+        Json.mkObj [("program", Json.str n), ("head", Json.str h), ("invariant", Json.str i),
+          ("measure", Json.str m)]).toArray)])]
 
 /-- Test a spec (Tested + Statistical + coverage); the Proved level is filled by the caller. -/
 def check (spec : EquivSpec) (nameA nameB : String) (nRandom : Nat) (seed : UInt64) : Report :=
@@ -384,198 +343,19 @@ def check (spec : EquivSpec) (nameA nameB : String) (nRandom : Nat) (seed : UInt
 def Report.firstDifference (r : Report) : Option (List (Reg × W32) × List (W32 × W32)) :=
   (r.tested.differences ++ r.statistical.differences).head?.map (fun d => (d.input ++ d.others, d.mem))
 
-/-! ## The command line -/
+/-- The steps a run took (a run that did not finish counts as its fuel). -/
+def RunResult.steps : RunResult → Nat
+  | .finished _ n => n
+  | .didNotFinish f => f
 
-/-- The O32 register names. -/
-def regNames : List String :=
-  ["zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
-   "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra"]
-
-/-- A decimal or `0x` hexadecimal number. -/
-def parseNum (s : String) : Option Nat :=
-  if s.startsWith "0x" || s.startsWith "0X" then
-    let ds := ((s.drop 2).toString).toList
-    if ds.isEmpty then none else
-    ds.foldlM (fun acc ch =>
-      if '0' ≤ ch && ch ≤ '9' then some (acc * 16 + (ch.toNat - '0'.toNat))
-      else if 'a' ≤ ch && ch ≤ 'f' then some (acc * 16 + (ch.toNat - 'a'.toNat + 10))
-      else if 'A' ≤ ch && ch ≤ 'F' then some (acc * 16 + (ch.toNat - 'A'.toNat + 10))
-      else none) 0
-  else s.toNat?
-
-def parseReg (s : String) : Option Reg :=
-  let s := if s.startsWith "$" then (s.drop 1).toString else s
-  match regNames.idxOf? s with
-  | some i => if h : i < 32 then some ⟨i, h⟩ else none
-  | none => match s.toNat? with
-    | some n => if h : n < 32 then some ⟨n, h⟩ else none
-    | none => none
-
-/-- `i32`, `i32[lo,hi]`, `u32[lo,hi]`, `nz`. -/
-def parseType (s : String) : Option InputType :=
-  let bounds (t : String) : Option (String × String) :=
-    if t.startsWith "[" && t.endsWith "]" then
-      match (((t.drop 1).dropEnd 1).toString.splitOn ",") with
-      | [a, b] => some (a.trimAscii.toString, b.trimAscii.toString)
-      | _ => none
-    else none
-  if s == "i32" || s == "any" then some .any
-  else if s == "nz" || s == "nonzero" then some .nonzero
-  else if s.startsWith "i32[" then
-    (bounds (s.drop 3).toString).bind fun (a, b) => do
-      let lo ← a.toInt?; let hi ← b.toInt?
-      if lo ≤ hi then some (.signed lo hi) else none
-  else if s.startsWith "u32[" then
-    (bounds (s.drop 3).toString).bind fun (a, b) => do
-      let lo ← a.toNat?; let hi ← b.toNat?
-      if lo ≤ hi then some (.unsigned lo hi) else none
-  else none
-
-def usage : String :=
-  "usage: lake exe EquivCheck A.asm B.asm --in REG:TYPE [--in ...] --out REG [--out ...]
-         [--mem-in BASE:WORDS[:TYPE]] [--mem-out BASE:BYTES]
-         [--n N] [--seed S] [--fuel F] [--emit FILE.lean] [--prove] [--json FILE]
-  TYPE: i32 (any word) | i32[lo,hi] (signed range) | u32[lo,hi] (unsigned range) | nz (non-zero)
-  --mem-in: an input memory region of WORDS words at BASE (contents of type TYPE, default i32);
-  --mem-out: an output memory region of BYTES bytes at BASE, compared at the exit.
-  --prove writes the Lean file (default EquivCheckProof.lean) and checks it with `lake env lean`.
-  --help prints this text.
-  Exit code: 0 no difference found, 1 a difference found, 2 usage or assembly error."
-
-structure Opts where
-  files : List String := []
-  ins : List (Reg × InputType) := []
-  outs : List Reg := []
-  n : Nat := 10000
-  seed : UInt64 := 1
-  fuel : Nat := 100000
-  memIn : List MemRegion := []
-  memOut : List (W32 × Nat) := []
-  emit : Option String := none
-  prove : Bool := false
-  json : Option String := none
-
-def parseArgs : List String → Opts → Except String Opts
-  | [], o => .ok o
-  | "--in" :: a :: rest, o =>
-    match a.splitOn ":" with
-    | [r, t] => match parseReg r, parseType t with
-      | some r, some t => parseArgs rest { o with ins := o.ins ++ [(r, t)] }
-      | _, _ => .error s!"bad --in {a}"
-    | _ => .error s!"bad --in {a}"
-  | "--out" :: r :: rest, o => match parseReg r with
-    | some r => parseArgs rest { o with outs := o.outs ++ [r] }
-    | none => .error s!"bad --out {r}"
-  | "--n" :: v :: rest, o => match v.toNat? with
-    | some n => parseArgs rest { o with n }
-    | none => .error s!"bad --n {v}"
-  | "--seed" :: v :: rest, o => match v.toNat? with
-    | some n => parseArgs rest { o with seed := n.toUInt64 }
-    | none => .error s!"bad --seed {v}"
-  | "--fuel" :: v :: rest, o => match v.toNat? with
-    | some n => parseArgs rest { o with fuel := n }
-    | none => .error s!"bad --fuel {v}"
-  | "--mem-in" :: a :: rest, o =>
-    match a.splitOn ":" with
-    | b :: w :: tyl =>
-      match parseNum b, w.toNat? with
-      | some base, some words =>
-        let ty := match tyl with | [t] => parseType t | _ => some .any
-        match ty with
-        | some ty => parseArgs rest { o with memIn := o.memIn ++ [{ base := BitVec.ofNat 32 base, words, ty }] }
-        | none => .error s!"bad --mem-in {a}"
-      | _, _ => .error s!"bad --mem-in {a}"
-    | _ => .error s!"bad --mem-in {a}"
-  | "--mem-out" :: a :: rest, o =>
-    match a.splitOn ":" with
-    | [b, n] =>
-      match parseNum b, n.toNat? with
-      | some base, some bytes => parseArgs rest { o with memOut := o.memOut ++ [(BitVec.ofNat 32 base, bytes)] }
-      | _, _ => .error s!"bad --mem-out {a}"
-    | _ => .error s!"bad --mem-out {a}"
-  | "--emit" :: f :: rest, o => parseArgs rest { o with emit := some f }
-  | "--prove" :: rest, o => parseArgs rest { o with prove := true }
-  | "--json" :: f :: rest, o => parseArgs rest { o with json := some f }
-  | a :: rest, o =>
-    if a.startsWith "--" then .error s!"unknown option {a}" else parseArgs rest { o with files := o.files ++ [a] }
-
-/-- The goals of the `unsolved goals` errors in Lean's output, one string per goal. -/
-def openGoalsOf (text : String) : List String := Id.run do
-  let mut goals : List String := []
-  let mut cur : List String := []
-  let mut inside := false
-  for l in text.splitOn "\n" do
-    if (l.splitOn "error: unsolved goals").length > 1 then
-      if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
-      cur := []; inside := true
-    else if inside then
-      if (l.splitOn ": error").length > 1 || (l.splitOn ": warning").length > 1 ||
-          (l.splitOn "depends on axioms").length > 1 then
-        if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
-        cur := []; inside := false
-      else if l.trimAscii.isEmpty then
-        if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
-        cur := []
-      else cur := cur ++ [l]
-  if !cur.isEmpty then goals := goals ++ ["\n".intercalate cur]
-  return goals
-
-/-- Check the emitted Lean file with `lake env lean`: the status line, the `#print axioms` output and
-the goals left open. -/
-def runLean (file thm : String) : IO (String × String × List String) := do
-  let out ← IO.Process.output { cmd := "timeout", args := #["900", "lake", "env", "lean", file] }
-  let text := out.stdout ++ out.stderr
-  let axLine := ((text.splitOn "\n").find? (fun l => (l.splitOn "depends on axioms").length > 1)).getD ""
-  let errs := (text.splitOn "\n").filter (fun l => (l.splitOn "error").length > 1)
-  let okAxioms := axLine.length > 0 && (axLine.splitOn "sorryAx").length == 1
-  let goals := openGoalsOf text
-  if out.exitCode == 0 && errs.isEmpty && okAxioms then
-    pure (s!"checked by `lake env lean {file}`: no error", axLine.trimAscii.toString, [])
-  else if !goals.isEmpty then
-    pure (s!"NOT proved: `{thm}` left {goals.length} goal(s) open (listed below); close them at the marked place in {file}",
-      axLine.trimAscii.toString, goals)
-  else
-    pure (s!"NOT proved: `lake env lean {file}` failed (exit {out.exitCode}): " ++
-      ((errs.take 3).foldl (· ++ " | " ++ ·) ""), axLine.trimAscii.toString, [])
-
-def cli (args : List String) : IO UInt32 := do
-  if args.contains "--help" || args.contains "-h" then
-    IO.println usage; return 0
-  match parseArgs args {} with
-  | .error e => IO.eprintln s!"{e}\n{usage}"; pure 2
-  | .ok o =>
-    match o.files with
-    | [fa, fb] =>
-      if (o.ins.isEmpty && o.memIn.isEmpty) || (o.outs.isEmpty && o.memOut.isEmpty) then
-        IO.eprintln usage; return 2
-      let srcA ← IO.FS.readFile fa
-      let srcB ← IO.FS.readFile fb
-      match codeOf srcA, codeOf srcB with
-      | .error e, _ => IO.eprintln s!"{fa}: {e}"; pure 2
-      | _, .error e => IO.eprintln s!"{fb}: {e}"; pure 2
-      | .ok ca, .ok cb =>
-        let spec : EquivSpec := { progA := ⟨srcA, ca⟩, progB := ⟨srcB, cb⟩, inputs := o.ins,
-                                  outputs := o.outs, memIn := o.memIn, memOut := o.memOut, fuel := o.fuel }
-        let addrs := spec.memWords.map Prod.fst
-        if !(loadableAddrs (ca.pairs.map Prod.fst ++ addrs) && loadableAddrs (cb.pairs.map Prod.fst ++ addrs)) then
-          IO.eprintln "the input memory regions overlap a program, or are not word-aligned"; return 2
-        let mut r := check spec fa fb o.n o.seed
-        let cex := r.firstDifference
-        let thm := if cex.isSome then "programs_refuted" else "programs_equivalent"
-        let file := o.emit.getD "EquivCheckProof.lean"
-        if o.prove || o.emit.isSome then
-          IO.FS.writeFile file (leanFile srcA srcB spec thm cex)
-          r := { r with theorem_ := s!"{thm} : spec.{if cex.isSome then "Refuted" else "Holds"} ({file})",
-                        proved := "not attempted (Lean file written; check it with `lake env lean " ++ file ++ "`)" }
-        if o.prove then
-          if cex.isNone && (proofTactic spec).isNone then
-            r := { r with proved := "not attempted: a program loops and no input has a small declared range; a loop needs an invariant (`equiv_prove_loop`, see the template in " ++ file ++ ")" }
-          else
-            let (st, ax, gs) ← runLean file thm
-            r := { r with proved := st, axioms := ax, openGoals := gs }
-        IO.println r.text
-        if let some j := o.json then IO.FS.writeFile j (r.json.pretty ++ "\n")
-        pure (if cex.isSome then 1 else 0)
-    | _ => IO.eprintln usage; pure 2
+/-- The difference whose two runs are the shortest (the first such in the report's order): the
+counterexample the refutation proof evaluates, so the cheapest one for the kernel. -/
+def Report.shortestDifference (r : Report) : Option (List (Reg × W32) × List (W32 × W32)) :=
+  let ds := r.tested.differences ++ r.statistical.differences
+  let cost (d : Difference) := d.a.steps + d.b.steps
+  (ds.foldl (fun best d => match best with
+    | none => some d
+    | some b => if cost d < cost b then some d else some b) none).map
+    fun d => (d.input ++ d.others, d.mem)
 
 end Equiv.Check
