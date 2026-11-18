@@ -139,3 +139,13 @@ import Semantics.Equiv.Check
 import Semantics.Equiv.Infer
 import Semantics.Equiv.Cli
 import Semantics.Equiv.LibraryExample
+-- Rewrite rules proved once for all registers (Semantics/Rewrite): the rule notion and its library,
+-- the composition theorem (`Ends.rewrite`) and a converter proved correct by construction
+-- (`convert_derives`).
+import Semantics.Rewrite.Rule
+import Semantics.Rewrite.Rules
+import Semantics.Rewrite.Ops
+import Semantics.Rewrite.Compose
+import Semantics.Rewrite.Convert
+import Semantics.Rewrite.Concrete
+import Semantics.Rewrite.Examples
